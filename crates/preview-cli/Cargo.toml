@@ -12,7 +12,7 @@ name = "preview"
 path = "src/main.rs"
 
 [features]
-default = ["tui", "mcp", "html-js", "svg-graphics"]
+default = ["tui", "mcp", "html-js", "svg-graphics", "cdp"]
 tui = [
     "dep:bitefoundry-theme",
     "dep:bitefoundry-tui-chrome",
@@ -25,6 +25,8 @@ tui = [
 mcp = ["dep:base64", "dep:bitefoundry-mcp", "dep:tokio", "bitefoundry-runtime/cli"]
 html-js = ["tui", "bitefoundry-tui-preview/html-js"]
 svg-graphics = ["tui", "bitefoundry-tui-preview/html-graphics"]
+# Interactive HTML view and HTML page capture through a local headless Edge/Chrome.
+cdp = ["dep:preview-cdp"]
 
 [dependencies]
 anyhow.workspace = true
@@ -38,6 +40,7 @@ bitefoundry-tui-mouse = { workspace = true, optional = true }
 bitefoundry-tui-preview = { workspace = true, optional = true }
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.29"
+preview-cdp = { workspace = true, optional = true }
 preview-core.workspace = true
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"], optional = true }
 serde_json.workspace = true

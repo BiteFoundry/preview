@@ -1,0 +1,24 @@
+[package]
+name = "preview-cdp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Interactive HTML preview and page capture for BiteFoundry preview through a local headless Edge/Chrome over the DevTools pipe."
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+bitefoundry-runtime.workspace = true
+png = "0.18"
+preview-core.workspace = true
+rand = "0.8"
+serde_json.workspace = true
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_JobObjects"] }

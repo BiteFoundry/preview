@@ -191,6 +191,8 @@ pub struct Source {
     pub bytes: Arc<Vec<u8>>,
     pub kind: FileKind,
     pub base_dir: Option<PathBuf>,
+    /// The canonical file this was read from (`None` for stdin); never derived from a display name.
+    pub path: Option<PathBuf>,
 }
 
 impl Source {
@@ -202,6 +204,7 @@ impl Source {
             bytes: Arc::new(bytes),
             kind,
             base_dir: None,
+            path: None,
         }
     }
 
@@ -209,6 +212,12 @@ impl Source {
     /// directory without `..` segments; invalid or UNC directories are ignored at render time).
     pub fn with_base_dir(mut self, dir: PathBuf) -> Self {
         self.base_dir = Some(dir);
+        self
+    }
+
+    /// Records the canonical file path, used to serve HTML from its own location.
+    pub fn with_path(mut self, path: PathBuf) -> Self {
+        self.path = Some(path);
         self
     }
 

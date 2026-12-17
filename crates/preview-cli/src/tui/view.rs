@@ -17,7 +17,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::app::{App, Body, TextView};
+use super::app::{App, Body, TextView, is_html};
 
 pub fn draw(
     frame: &mut Frame,
@@ -116,6 +116,9 @@ pub fn draw(
             app.selection
                 .record_and_highlight(buf, view.top, Style::default());
         }
+        // Pixels only: the draw loop streams the page's frames over `content`.
+        #[cfg(feature = "cdp")]
+        Some(Body::Web(_)) => {}
     }
     draw_status(frame, status, app, &t);
     if let Some(picker) = &mut app.picker {
@@ -379,6 +382,14 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
             "[ ] page  +/- zoom  p protocol  o open  r reload  b files  q quit".into()
         }
         Some(Body::Office { app, .. }) => format!("e open in {app}  r reload  b files  q quit"),
+        #[cfg(feature = "cdp")]
+        Some(Body::Web(_)) => format!(
+            "F6 text  Alt+O browser  Ctrl+R reload  Ctrl+B files  Ctrl+Q quit  [{} · CDP]",
+            app.caps.protocol.label()
+        ),
+        Some(Body::Html(state)) if app.web_available() && is_html(state) => {
+            "F6 web  m rich/raw  Tab links  Enter follow  o open  r reload  b files  q quit".into()
+        }
         Some(Body::Html(_)) => {
             "m rich/raw  Tab links  Enter follow  o open  r reload  b files  q quit".into()
         }

@@ -21,6 +21,10 @@ use bitefoundry_theme::{
 use bitefoundry_tui_chrome::write_lines_ansi;
 #[cfg(feature = "tui")]
 use bitefoundry_tui_preview::HtmlTheme;
+#[cfg(feature = "cdp")]
+use preview_cdp::{CancelHandle, CapturedPage, HtmlInput, NetworkPolicy, capture_html_page};
+#[cfg(feature = "cdp")]
+use preview_core::image_svg::decode_raster;
 use preview_core::{FileKind, RenderedPage, Source, code_data, html_md, io as pio, office};
 use serde_json::json;
 
@@ -33,26 +37,64 @@ const TEXT_WIDTH: u16 = 100;
 
 /// Reads `path` (or stdin for `-`) within `--max-bytes` and sniffs its kind.
 pub fn load_source(path: &Path, opts: &SourceOpts) -> Result<Source> {
-    let (name, bytes, base_dir) = if path.as_os_str() == "-" {
+    if path.as_os_str() == "-" {
         let bytes = pio::read_stdin_bounded(opts.max_bytes).context("cannot read stdin")?;
-        (opts.name.clone(), bytes, None)
-    } else {
-        let bytes = pio::read_regular_bounded(path, opts.max_bytes, false)
-            .with_context(|| format!("cannot read {}", path.display()))?;
-        let name = opts
-            .name
-            .clone()
-            .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()));
-        let base_dir = std::fs::canonicalize(path)
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf));
-        (name, bytes, base_dir)
-    };
+        return Ok(Source::new(opts.name.clone(), bytes, opts.kind));
+    }
+    let bytes = pio::read_regular_bounded(path, opts.max_bytes, false)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let name = opts
+        .name
+        .clone()
+        .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()));
     let mut source = Source::new(name, bytes, opts.kind);
-    if let Some(dir) = base_dir {
-        source = source.with_base_dir(dir);
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        if let Some(dir) = canonical.parent() {
+            source = source.with_base_dir(dir.to_path_buf());
+        }
+        source = source.with_path(canonical);
     }
     Ok(source)
+}
+
+/// One 1024x768 CSS-pixel page of an HTML source through the local browser: a file is served
+/// from its canonical path (so `--as html` works on any extension), stdin is loaded inline.
+#[cfg(feature = "cdp")]
+pub fn capture_html(
+    source: &Source,
+    page: usize,
+    dpi: f32,
+    max_bytes: u64,
+    policy: NetworkPolicy,
+    cancel: Option<&CancelHandle>,
+) -> Result<CapturedPage> {
+    let text = source.text();
+    let input = match (&source.path, &source.base_dir) {
+        (Some(path), Some(base_dir)) => HtmlInput::File {
+            path,
+            base_dir,
+            entry_max_bytes: max_bytes,
+        },
+        _ => HtmlInput::Inline(&text),
+    };
+    capture_html_page(input, page, dpi, policy, cancel)
+}
+
+/// The selected page as PNG: HTML through the browser, everything else through preview-core.
+fn page_png(
+    source: &Source,
+    page: u32,
+    dpi: f32,
+    max_bytes: u64,
+    password: &str,
+) -> Result<Vec<u8>> {
+    #[cfg(feature = "cdp")]
+    if source.kind == FileKind::Html {
+        let policy = NetworkPolicy::PublicAndLocal;
+        return Ok(capture_html(source, page_index(page), dpi, max_bytes, policy, None)?.png);
+    }
+    let _ = max_bytes;
+    source.render(page_index(page), dpi, password)?.to_png()
 }
 
 /// The PDF password from `--password-env`, or `""`.
@@ -137,9 +179,8 @@ pub fn text(args: &TextArgs) -> Result<()> {
 
 pub fn render(args: &RenderArgs) -> Result<()> {
     let (source, password) = load(&args.input)?;
-    let png = source
-        .render(page_index(args.page), args.dpi, &password)?
-        .to_png()?;
+    let max_bytes = args.input.source.max_bytes;
+    let png = page_png(&source, args.page, args.dpi, max_bytes, &password)?;
     match &args.out {
         Some(path) => pio::write_new_file(path, &png)
             .with_context(|| format!("cannot create {}", path.display()))?,
@@ -170,7 +211,14 @@ pub fn cat(args: &CatArgs) -> Result<()> {
         CatFormat::Auto => CatFormat::Text,
         other => other,
     };
-    let page = || source.render(page_index(args.page), args.dpi, &password);
+    let max_bytes = args.input.source.max_bytes;
+    let page = || match source.kind {
+        #[cfg(feature = "cdp")]
+        FileKind::Html => decode_raster(&page_png(
+            &source, args.page, args.dpi, max_bytes, &password,
+        )?),
+        _ => source.render(page_index(args.page), args.dpi, &password),
+    };
     let mut out = io::stdout().lock();
     match format {
         #[cfg(feature = "tui")]
@@ -225,8 +273,13 @@ pub fn cat(args: &CatArgs) -> Result<()> {
             writeln!(out)?;
         }
         CatFormat::Image => {
-            let page = page()?;
-            let png = encode_png_rgba_fast(&page.rgba, page.width, page.height)?;
+            let png = match source.kind {
+                FileKind::Html => page_png(&source, args.page, args.dpi, max_bytes, &password)?,
+                _ => {
+                    let page = page()?;
+                    encode_png_rgba_fast(&page.rgba, page.width, page.height)?
+                }
+            };
             let caps = detect_graphics_caps(args.protocol.preference());
             out.write_all(render_ansi_stdout_with_caps(&png, cols, rows, caps)?.as_bytes())?;
         }

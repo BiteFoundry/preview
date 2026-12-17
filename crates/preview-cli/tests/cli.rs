@@ -244,15 +244,22 @@ fn cat_renders_data_formats() {
 }
 
 #[test]
-fn render_refuses_html_and_markdown() {
-    for (kind, message) in [
-        ("html", "requires the cdp feature"),
-        ("markdown", "rendered as rich text"),
-    ] {
-        let out = preview(&["render", "-", "--as", kind], b"<h1>Hi</h1>");
+fn render_refuses_markdown_and_html_without_cdp() {
+    let out = preview(&["render", "-", "--as", "markdown"], b"# Hi\n");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("rendered as rich text"));
+    let md = std::env::temp_dir().join(format!("preview-cli-{}-x.md", std::process::id()));
+    std::fs::write(&md, "# Hi\n").unwrap();
+    let out = preview(&["render", md.to_str().unwrap()], b"");
+    std::fs::remove_file(&md).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("rendered as rich text"));
+    // With cdp the page is captured by a real browser (see preview-cdp's live test).
+    #[cfg(not(feature = "cdp"))]
+    {
+        let out = preview(&["render", "-", "--as", "html"], b"<h1>Hi</h1>");
         assert_eq!(out.status.code(), Some(1));
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains(message), "{stderr}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("requires the cdp feature"));
     }
 }
 

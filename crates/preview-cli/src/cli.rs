@@ -25,12 +25,23 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Print a file: pixels for PDF/SVG/images, text for everything else
+    #[cfg_attr(
+        feature = "cdp",
+        doc = "\n\n--format image/halfblock captures an HTML page (1024x768 CSS px) in local Edge/Chrome."
+    )]
     Cat(CatArgs),
     /// Show kind, size, page count and lock state
     Info(InfoArgs),
     /// Extract terminal-safe text
     Text(TextArgs),
-    /// Rasterize a PDF page, SVG or image to PNG
+    #[cfg_attr(
+        feature = "cdp",
+        doc = "Rasterize a PDF page, SVG, image or HTML page (1024x768 CSS px, local Edge/Chrome) to PNG"
+    )]
+    #[cfg_attr(
+        not(feature = "cdp"),
+        doc = "Rasterize a PDF page, SVG or image to PNG"
+    )]
     Render(RenderArgs),
     /// Serve read-only document tools to AI agents over MCP stdio
     Mcp {
@@ -70,7 +81,11 @@ pub struct Input {
 pub struct CatArgs {
     #[command(flatten)]
     pub input: Input,
-    /// 1-based PDF page
+    #[cfg_attr(
+        feature = "cdp",
+        doc = "1-based PDF page, or 1024x768 CSS-pixel HTML page"
+    )]
+    #[cfg_attr(not(feature = "cdp"), doc = "1-based PDF page")]
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     pub page: u32,
     #[arg(long, default_value_t = DEFAULT_DPI)]
@@ -112,7 +127,11 @@ pub struct TextArgs {
 pub struct RenderArgs {
     #[command(flatten)]
     pub input: Input,
-    /// 1-based PDF page
+    #[cfg_attr(
+        feature = "cdp",
+        doc = "1-based PDF page, or 1024x768 CSS-pixel HTML page"
+    )]
+    #[cfg_attr(not(feature = "cdp"), doc = "1-based PDF page")]
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     pub page: u32,
     #[arg(long, default_value_t = DEFAULT_DPI)]

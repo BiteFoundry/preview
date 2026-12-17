@@ -19,6 +19,7 @@ bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", ta
 bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.4" }
 bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.4" }
 bitefoundry-tui-preview = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.4", default-features = false }
+preview-cdp = { path = "crates/preview-cdp" }
 preview-core = { path = "crates/preview-core", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
