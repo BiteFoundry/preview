@@ -1,0 +1,233 @@
+//! One-shot `cat`/`info`/`text`/`render` output to stdout.
+
+use std::io::{self, IsTerminal, Write};
+use std::path::Path;
+
+use anyhow::{Context as _, Result, bail};
+use bitefoundry_media::{
+    DEFAULT_PREVIEW_BG_RGB, FitBox, TerminalGraphicsCaps, color_to_rgb, compute_halfblock_dims,
+    detect_graphics_caps, encode_png_rgba_fast, halfblock_lines_to_ansi,
+    render_ansi_stdout_with_caps, render_halfblocks_rgba,
+};
+use bitefoundry_runtime::safe_text::{sanitize_terminal_inline, sanitize_terminal_text};
+use preview_core::{FileKind, RenderedPage, Source, code_data, html_md, io as pio, office};
+use serde_json::json;
+
+use crate::cli::{CatArgs, CatFormat, InfoArgs, Input, RenderArgs, SourceOpts, TextArgs};
+
+/// Background behind transparent pixels in halfblock output.
+const BG: (u8, u8, u8) = DEFAULT_PREVIEW_BG_RGB;
+/// Width used to wrap HTML/Markdown for `text` output.
+const TEXT_WIDTH: u16 = 100;
+
+/// Reads `path` (or stdin for `-`) within `--max-bytes` and sniffs its kind.
+pub fn load_source(path: &Path, opts: &SourceOpts) -> Result<Source> {
+    let (name, bytes) = if path.as_os_str() == "-" {
+        let bytes = pio::read_stdin_bounded(opts.max_bytes).context("cannot read stdin")?;
+        (opts.name.clone(), bytes)
+    } else {
+        let bytes = pio::read_regular_bounded(path, opts.max_bytes, false)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        let name = opts
+            .name
+            .clone()
+            .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()));
+        (name, bytes)
+    };
+    Ok(Source::new(name, bytes, opts.kind))
+}
+
+/// The PDF password from `--password-env`, or `""`.
+pub fn password(opts: &SourceOpts) -> Result<String> {
+    match &opts.password_env {
+        Some(var) => {
+            std::env::var(var).with_context(|| format!("environment variable {var} is not set"))
+        }
+        None => Ok(String::new()),
+    }
+}
+
+fn load(input: &Input) -> Result<(Source, String)> {
+    Ok((
+        load_source(&input.file, &input.source)?,
+        password(&input.source)?,
+    ))
+}
+
+pub fn info(args: &InfoArgs) -> Result<()> {
+    let (source, password) = load(&args.input)?;
+    let info = source.info(&password)?;
+    let mut out = io::stdout().lock();
+    if args.json {
+        serde_json::to_writer_pretty(&mut out, &info)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    writeln!(out, "kind: {}", info.kind)?;
+    if let Some(name) = &info.name {
+        writeln!(out, "name: {}", sanitize_terminal_inline(name))?;
+    }
+    writeln!(out, "bytes: {}", info.bytes)?;
+    if let Some(pages) = info.pages {
+        writeln!(out, "pages: {pages}")?;
+    }
+    if let (Some(w), Some(h)) = (info.width, info.height) {
+        writeln!(out, "size: {w}x{h}")?;
+    }
+    if info.kind == FileKind::Pdf {
+        writeln!(out, "locked: {}", info.locked)?;
+        writeln!(out, "password_required: {}", info.password_required)?;
+    }
+    if let Some(app) = info.name.as_deref().and_then(office::office_app) {
+        writeln!(out, "app: {app}")?;
+    }
+    if !info.outline.is_empty() {
+        writeln!(out, "outline:")?;
+        for item in &info.outline {
+            let indent = "  ".repeat(usize::from(item.level));
+            writeln!(out, "{indent}{}", item.title)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn text(args: &TextArgs) -> Result<()> {
+    let (source, password) = load(&args.input)?;
+    let pages = args.pages.map(|r| (r.first, r.last));
+    let extracted = source.extract_text(&password, pages, TEXT_WIDTH, args.max_chars)?;
+    let mut out = io::stdout().lock();
+    if args.json {
+        serde_json::to_writer_pretty(&mut out, &extracted)?;
+    } else {
+        out.write_all(extracted.text.trim_end().as_bytes())?;
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
+pub fn render(args: &RenderArgs) -> Result<()> {
+    let (source, password) = load(&args.input)?;
+    let png = source
+        .render(page_index(args.page), args.dpi, &password)?
+        .to_png()?;
+    match &args.out {
+        Some(path) => pio::write_new_file(path, &png)
+            .with_context(|| format!("cannot create {}", path.display()))?,
+        None => {
+            let mut out = io::stdout().lock();
+            if out.is_terminal() {
+                bail!("refusing to write PNG to a terminal: redirect stdout or pass --out NEW.png");
+            }
+            out.write_all(&png)?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+pub fn cat(args: &CatArgs) -> Result<()> {
+    let (source, password) = load(&args.input)?;
+    let tty = io::stdout().is_terminal();
+    let (term_cols, term_rows) = crossterm::terminal::size()
+        .ok()
+        .filter(|_| tty)
+        .map_or((80, 24), |(c, r)| (c, r.saturating_sub(1)));
+    let cols = args.width.unwrap_or(term_cols).max(1);
+    let rows = args.height.unwrap_or(term_rows).max(1);
+    let format = match args.format {
+        CatFormat::Auto if source.kind.is_visual() && tty => CatFormat::Image,
+        CatFormat::Auto if source.kind.is_visual() => CatFormat::Halfblock,
+        CatFormat::Auto => CatFormat::Text,
+        other => other,
+    };
+    let page = || source.render(page_index(args.page), args.dpi, &password);
+    let mut out = io::stdout().lock();
+    match format {
+        CatFormat::Text => {
+            let text = text_view(&source, &password, args.page, cols)?;
+            out.write_all(sanitize_terminal_text(&text).as_bytes())?;
+            writeln!(out)?;
+        }
+        CatFormat::Halfblock => {
+            let page = page()?;
+            let (c, r) = halfblock_size(&page, cols, rows);
+            let lines = render_halfblocks_rgba(&page.rgba, page.width, page.height, c, r, BG)?;
+            out.write_all(halfblock_lines_to_ansi(&lines, c, r).as_bytes())?;
+        }
+        CatFormat::HalfblockJson => {
+            let page = page()?;
+            let (c, r) = halfblock_size(&page, cols, rows);
+            let lines = render_halfblocks_rgba(&page.rgba, page.width, page.height, c, r, BG)?;
+            let rgb = |color: Option<_>| {
+                let (r, g, b) = color.map_or(BG, |c| color_to_rgb(c, BG));
+                [r, g, b]
+            };
+            let lines: Vec<Vec<_>> = lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .flat_map(|span| {
+                            let (fg, bg) = (rgb(span.style.fg), rgb(span.style.bg));
+                            span.content.chars().map(
+                                move |ch| json!({ "fg": fg, "bg": bg, "text": ch.to_string() }),
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+            serde_json::to_writer(&mut out, &json!({ "cols": c, "rows": r, "lines": lines }))?;
+            writeln!(out)?;
+        }
+        CatFormat::Image => {
+            let page = page()?;
+            let png = encode_png_rgba_fast(&page.rgba, page.width, page.height)?;
+            let caps = detect_graphics_caps(args.protocol.preference());
+            out.write_all(render_ansi_stdout_with_caps(&png, cols, rows, caps)?.as_bytes())?;
+        }
+        CatFormat::Auto => unreachable!("auto is resolved above"),
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn page_index(page: u32) -> usize {
+    page.saturating_sub(1) as usize
+}
+
+/// Halfblock grid size (cells) that fits `page` into `cols` x `rows`.
+fn halfblock_size(page: &RenderedPage, cols: u16, rows: u16) -> (u16, u16) {
+    let cell_px = TerminalGraphicsCaps::default().cell_px;
+    let fit = FitBox::fixed(cols, rows);
+    let (c, subrows) = compute_halfblock_dims(page.width, page.height, fit, cell_px);
+    (c as u16, (subrows / 2).max(1) as u16)
+}
+
+/// The document as text for `cat --format text`.
+fn text_view(source: &Source, password: &str, page: u32, width: u16) -> Result<String> {
+    Ok(match source.kind {
+        FileKind::Pdf => {
+            let index = page_index(page);
+            source
+                .extract_text(password, Some((index, index)), width, usize::MAX)?
+                .text
+        }
+        FileKind::Html | FileKind::Markdown => {
+            html_md::rendered_text(source.kind, &source.text(), width)
+        }
+        FileKind::Image => bail!("images have no text form; use --format image or halfblock"),
+        FileKind::Binary => bail!("binary file: nothing to print as text"),
+        FileKind::Office => {
+            let app = source
+                .name
+                .as_deref()
+                .and_then(office::office_app)
+                .unwrap_or("docx");
+            format!(
+                "Office document ({} bytes): open it with the BiteFoundry {app} app.",
+                source.bytes.len()
+            )
+        }
+        _ => code_data::source_lines(source, true)?.join("\n"),
+    })
+}

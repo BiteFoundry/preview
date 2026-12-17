@@ -1,0 +1,370 @@
+//! Frame drawing: tab bar, directory browser, content views and status line.
+
+use bitefoundry_runtime::safe_text::sanitize_terminal_inline;
+use bitefoundry_theme::{SemanticStyles, ThemeTokens, draw_theme_picker_layout};
+use bitefoundry_tui_preview::{
+    ActivePixelGraphic, HtmlRenderContext, ImageRenderContext, PixelLayerPlacement,
+    TerminalGraphicsCaps, render_html_preview_modal, render_image_preview_modal,
+};
+use preview_core::code_data::Segment;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use super::app::{App, Body, TextView};
+
+const TREE_WIDTH: u16 = 30;
+
+pub fn draw(
+    frame: &mut Frame,
+    app: &mut App,
+    active: &[ActivePixelGraphic],
+    pixels: &mut Vec<PixelLayerPlacement>,
+) {
+    let area = frame.area();
+    let t = app.tokens.clone();
+    frame
+        .buffer_mut()
+        .set_style(area, Style::new().fg(t.fg_primary).bg(t.bg_canvas));
+    let [tab_bar, body, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let (tree, content) = if app.show_tree {
+        let [tree, content] = Layout::horizontal([
+            Constraint::Length(TREE_WIDTH.min(body.width / 2)),
+            Constraint::Fill(1),
+        ])
+        .areas(body);
+        (tree, content)
+    } else {
+        (Rect::ZERO, body)
+    };
+    (app.hits.tree, app.hits.content) = (tree, content);
+    draw_tabs(frame, tab_bar, app, &t);
+    if app.show_tree {
+        draw_tree(frame, tree, app, &t);
+    }
+
+    let semantic = SemanticStyles::new(t.clone());
+    let active = if app.picker.is_some() {
+        &[][..]
+    } else {
+        active
+    };
+    app.prepare_visual(content);
+    let caps = app.caps;
+    match app.tabs.get_mut(app.active).map(|tab| &mut tab.body) {
+        None => message(
+            frame,
+            content,
+            "No file open.\n\nCtrl+O or b: browse files   q: quit",
+            &t,
+        ),
+        Some(Body::Message(text)) => message(frame, content, text, &t),
+        Some(Body::Html(state)) => {
+            let ctx = HtmlRenderContext::new(&semantic)
+                .with_graphics_caps(caps)
+                .with_active_pixels(active);
+            app.hits.html =
+                render_html_preview_modal(frame.buffer_mut(), content, state, &ctx, pixels);
+        }
+        Some(Body::Visual(v)) => {
+            let caps = TerminalGraphicsCaps {
+                protocol: v.state.protocol,
+                ..caps
+            };
+            let (key, rendered) = match &v.rendered {
+                Some((key, rendered)) => (key.as_str(), Some(rendered)),
+                None => ("", None),
+            };
+            let ctx = ImageRenderContext::new(&semantic, key, rendered)
+                .with_graphics_caps(caps)
+                .with_active_pixels(active);
+            render_image_preview_modal(frame.buffer_mut(), content, &mut v.state, &ctx, pixels);
+        }
+        Some(Body::Text(view)) => draw_text(frame, content, view, &t),
+    }
+    draw_status(frame, status, app, &t);
+    if let Some(picker) = &mut app.picker {
+        pixels.clear();
+        app.hits.picker = Some(draw_theme_picker_layout(frame, area, picker, &t, None));
+    }
+}
+
+fn draw_tabs(frame: &mut Frame, area: Rect, app: &mut App, t: &ThemeTokens) {
+    app.hits.tabs.clear();
+    let mut x = area.x;
+    let mut spans = Vec::new();
+    for (i, tab) in app.tabs.iter().enumerate() {
+        let title = truncate(&sanitize_terminal_inline(&tab.title), 24);
+        let label = format!(" {}:{title} ", i + 1);
+        let width = (label.width() as u16).min(area.right().saturating_sub(x));
+        let style = if i == app.active {
+            Style::new()
+                .fg(t.selection_fg)
+                .bg(t.selection_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(t.fg_muted).bg(t.bg_header)
+        };
+        app.hits.tabs.push(Rect::new(x, area.y, width, 1));
+        x += width;
+        spans.push(Span::styled(label, style));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::new().bg(t.bg_header)),
+        area,
+    );
+}
+
+fn draw_tree(frame: &mut Frame, area: Rect, app: &mut App, t: &ThemeTokens) {
+    let tree = &mut app.tree;
+    let rows = usize::from(area.height.saturating_sub(1));
+    if tree.selected < tree.top {
+        tree.top = tree.selected;
+    } else if rows > 0 && tree.selected >= tree.top + rows {
+        tree.top = tree.selected + 1 - rows;
+    }
+    let width = usize::from(area.width.saturating_sub(1));
+    let dir = sanitize_terminal_inline(&tree.dir.display().to_string()).into_owned();
+    let mut lines = vec![Line::styled(
+        truncate_left(&dir, width),
+        Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
+    )];
+    for (i, entry) in tree.entries.iter().enumerate().skip(tree.top).take(rows) {
+        let name = if entry.is_dir {
+            format!("{}/", entry.name)
+        } else {
+            entry.name.clone()
+        };
+        let style = match (i == tree.selected, app.tree_focus) {
+            (true, true) => Style::new().fg(t.selection_fg).bg(t.selection_bg),
+            (true, false) => Style::new().bg(t.bg_selected),
+            _ if entry.is_dir => Style::new().fg(t.accent),
+            _ => Style::new().fg(t.fg_primary),
+        };
+        lines.push(Line::styled(truncate(&name, width), style));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::new().bg(t.bg_sidebar)),
+        area,
+    );
+}
+
+fn draw_text(frame: &mut Frame, area: Rect, view: &mut TextView, t: &ThemeTokens) {
+    let height = usize::from(area.height);
+    let gutter = view.lines.len().max(1).to_string().len() + 1;
+    let width = usize::from(area.width).saturating_sub(gutter + 1).max(1);
+    let end = (view.top + height).min(view.lines.len());
+    let segments = view
+        .highlighter
+        .as_mut()
+        .map(|h| h.highlight_until(&view.lines, end));
+    let current_hit = view.search.hits.get(view.search.current).copied();
+    let mut rows: Vec<Line> = Vec::with_capacity(height);
+    for i in view.top..end {
+        let styled: Vec<(&str, Style)> = match segments {
+            Some(segments) if i < segments.len() => segments[i]
+                .iter()
+                .map(|s| (s.text.as_str(), segment_style(s)))
+                .collect(),
+            _ => vec![(view.lines[i].as_str(), Style::new().fg(t.fg_primary))],
+        };
+        let number_style = if Some(i) == current_hit {
+            Style::new().fg(t.selection_fg).bg(t.selection_bg)
+        } else if view.search.hits.binary_search(&i).is_ok() {
+            Style::new().fg(t.warning).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(t.fg_subtle)
+        };
+        for (k, chunk) in cut(&styled, view.left, width, view.wrap)
+            .into_iter()
+            .enumerate()
+        {
+            let number = if k == 0 {
+                format!("{:>w$} ", i + 1, w = gutter - 1)
+            } else {
+                " ".repeat(gutter)
+            };
+            let mut spans = vec![Span::styled(number, number_style)];
+            spans.extend(chunk);
+            rows.push(Line::from(spans));
+            if rows.len() == height {
+                break;
+            }
+        }
+        if rows.len() == height {
+            break;
+        }
+    }
+    frame.render_widget(Paragraph::new(rows).style(Style::new().bg(t.bg_code)), area);
+}
+
+fn segment_style(segment: &Segment) -> Style {
+    let [r, g, b] = segment.fg;
+    let mut style = Style::new().fg(Color::Rgb(r, g, b));
+    if segment.bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if segment.italic {
+        style = style.add_modifier(Modifier::ITALIC);
+    }
+    style
+}
+
+/// Cuts styled text into display rows of `width` columns after skipping `skip` columns; without
+/// `wrap` only the first row is kept.
+fn cut(text: &[(&str, Style)], skip: usize, width: usize, wrap: bool) -> Vec<Vec<Span<'static>>> {
+    let mut rows = vec![Vec::new()];
+    let (mut col, mut used) = (0, 0);
+    for &(part, style) in text {
+        let mut run = String::new();
+        for ch in part.chars() {
+            let w = ch.width().unwrap_or(0);
+            col += w;
+            if col <= skip {
+                continue;
+            }
+            if used + w > width {
+                if !wrap {
+                    break;
+                }
+                rows.last_mut()
+                    .expect("non-empty")
+                    .push(Span::styled(std::mem::take(&mut run), style));
+                rows.push(Vec::new());
+                used = 0;
+            }
+            run.push(ch);
+            used += w;
+        }
+        if !run.is_empty() {
+            rows.last_mut()
+                .expect("non-empty")
+                .push(Span::styled(run, style));
+        }
+    }
+    rows
+}
+
+fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
+    let tab = app.tabs.get(app.active);
+    let left = match tab.map(|tab| &tab.body) {
+        Some(Body::Text(view)) if view.search.typing => format!("/{}▏", view.search.query),
+        _ if !app.status.is_empty() => app.status.clone(),
+        _ if app.tree_focus && app.show_tree => {
+            "↑↓ select  Enter open  ⌫ up  . hidden  Tab content  b hide".into()
+        }
+        Some(Body::Text(view)) if !view.search.query.is_empty() => {
+            format!(
+                "/{}: {} matches  n/N next/prev  w wrap  Ctrl+T theme  q quit",
+                view.search.query,
+                view.search.hits.len()
+            )
+        }
+        Some(Body::Text(_)) => {
+            "/ search  w wrap  p pretty JSON  b files  Ctrl+T theme  q quit".into()
+        }
+        Some(Body::Visual(_)) => {
+            "[ ] page  +/- zoom  p protocol  o open  r reload  b files  q quit".into()
+        }
+        Some(Body::Html(_)) => {
+            "m rich/raw  Tab links  Enter follow  o open  r reload  b files  q quit".into()
+        }
+        _ => "b files  Ctrl+T theme  q quit".into(),
+    };
+    let right = tab.map_or(String::new(), |_| {
+        format!(" {}/{} ", app.active + 1, app.tabs.len())
+    });
+    let width = usize::from(area.width).saturating_sub(right.width());
+    let line = Line::from(vec![
+        Span::styled(
+            format!(
+                "{:<width$}",
+                truncate(&sanitize_terminal_inline(&left), width)
+            ),
+            Style::new().fg(t.fg_muted),
+        ),
+        Span::styled(right, Style::new().fg(t.accent)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(line).style(Style::new().bg(t.bg_header)),
+        area,
+    );
+}
+
+fn message(frame: &mut Frame, area: Rect, text: &str, t: &ThemeTokens) {
+    let inner = Rect::new(
+        area.x + 2,
+        area.y + 1,
+        area.width.saturating_sub(4),
+        area.height.saturating_sub(1),
+    );
+    frame.render_widget(
+        Paragraph::new(text.to_owned())
+            .wrap(Wrap { trim: false })
+            .style(Style::new().fg(t.fg_muted)),
+        inner,
+    );
+}
+
+fn truncate(s: &str, width: usize) -> String {
+    if s.width() <= width {
+        return s.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in s.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+fn truncate_left(s: &str, width: usize) -> String {
+    if s.width() <= width {
+        return s.to_owned();
+    }
+    let mut tail: Vec<char> = Vec::new();
+    let mut used = 1;
+    for ch in s.chars().rev() {
+        used += ch.width().unwrap_or(0);
+        if used > width {
+            break;
+        }
+        tail.push(ch);
+    }
+    std::iter::once('…').chain(tail.into_iter().rev()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(text: &str, skip: usize, width: usize, wrap: bool) -> Vec<String> {
+        cut(&[(text, Style::new())], skip, width, wrap)
+            .into_iter()
+            .map(|row| row.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn cut_respects_wide_characters() {
+        assert_eq!(rows("가나다라", 0, 4, true), ["가나", "다라"]);
+        assert_eq!(rows("가나다라", 2, 4, false), ["나다"]);
+        assert_eq!(rows("abcdef", 0, 4, false), ["abcd"]);
+        assert_eq!(truncate("가나다라", 5), "가나…");
+        assert_eq!(truncate_left("C:/very/long/path", 8), "…ng/path");
+    }
+}

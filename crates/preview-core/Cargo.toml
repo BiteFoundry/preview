@@ -5,12 +5,26 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Pure-Rust, UI-agnostic file preview engine (PDF via hayro, HTML/Markdown/SVG via bitefoundry-html, raster images) for BiteFoundry preview and StackBite."
+description = "Pure-Rust, UI-agnostic file preview engine (PDF, HTML, Markdown, SVG, raster images, code and data) for BiteFoundry preview and StackBite."
 
 [dependencies]
 anyhow.workspace = true
 bitefoundry-html.workspace = true
-hayro.workspace = true
-hayro-cmap.workspace = true
-image.workspace = true
+bitefoundry-runtime.workspace = true
+csv = "1.4"
+flate2 = "1"
+fontdb = "0.24"
+hayro = "0.10"
+hayro-cmap = "0.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
+resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 serde.workspace = true
+serde_json.workspace = true
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"

@@ -1,0 +1,73 @@
+//! HTML and Markdown rendering, heading outlines and plain-text extraction.
+
+use bitefoundry_html::{
+    DomDocument, DomNodeId, HtmlTheme, RenderedHtml, markdown_to_html_document, render_dom,
+    render_markdown_document,
+};
+use bitefoundry_runtime::safe_text::sanitize_terminal_inline;
+
+use crate::{FileKind, OutlineItem};
+
+/// Renders HTML (or Markdown when `kind` is [`FileKind::Markdown`]) into wrapped terminal lines.
+pub fn render(kind: FileKind, raw: &str, width: u16, theme: &HtmlTheme) -> RenderedHtml {
+    if kind == FileKind::Markdown {
+        render_markdown_document(raw, usize::from(width), theme, false)
+    } else {
+        render_dom(&DomDocument::parse(raw), width, theme, None, None, false)
+    }
+}
+
+/// The rendered document as plain text, one wrapped line per line.
+pub fn rendered_text(kind: FileKind, raw: &str, width: u16) -> String {
+    let rendered = render(kind, raw, width, &HtmlTheme::no_color());
+    let mut out = String::new();
+    for line in &rendered.lines {
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        out.push_str(text.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// Visible `h1`–`h6` headings in document order.
+pub fn outline(kind: FileKind, raw: &str) -> Vec<OutlineItem> {
+    let doc = if kind == FileKind::Markdown {
+        DomDocument::parse(&markdown_to_html_document(None, raw))
+    } else {
+        DomDocument::parse(raw)
+    };
+    let mut items = Vec::new();
+    collect_headings(&doc, doc.root(), &mut items);
+    items
+}
+
+fn collect_headings(doc: &DomDocument, id: DomNodeId, items: &mut Vec<OutlineItem>) {
+    if doc.is_effectively_hidden(id) {
+        return;
+    }
+    let level = doc.element(id).and_then(|el| match el.tag.as_str() {
+        "h1" => Some(1),
+        "h2" => Some(2),
+        "h3" => Some(3),
+        "h4" => Some(4),
+        "h5" => Some(5),
+        "h6" => Some(6),
+        _ => None,
+    });
+    if let Some(level) = level {
+        let text = doc.visible_text_content(id);
+        let title = sanitize_terminal_inline(&text)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !title.is_empty() {
+            items.push(OutlineItem { level, title });
+        }
+        return;
+    }
+    if let Some(node) = doc.node(id) {
+        for &child in &node.children {
+            collect_headings(doc, child, items);
+        }
+    }
+}
