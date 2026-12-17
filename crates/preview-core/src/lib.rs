@@ -7,8 +7,6 @@
 
 pub mod code_data;
 pub mod html_md;
-#[cfg(feature = "pixel-html")]
-pub mod html_pixel;
 pub mod image_svg;
 pub mod io;
 pub mod office;
@@ -307,8 +305,7 @@ impl Source {
         Ok(ExtractedText { text, truncated })
     }
 
-    /// Renders one 0-based page (PDF, or HTML/Markdown when `pixel-html` is enabled) or the whole
-    /// image (SVG/raster) to straight RGBA8.
+    /// Renders one 0-based page (PDF) or the whole image (SVG/raster) to straight RGBA8.
     pub fn render(&self, page: usize, dpi: f32, password: &str) -> Result<RenderedPage> {
         if !(dpi.is_finite() && dpi > 0.0 && dpi <= MAX_DPI) {
             bail!("--dpi must be a number in (0, {MAX_DPI}]");
@@ -321,15 +318,10 @@ impl Source {
             }
             FileKind::Svg => image_svg::render_svg(&self.bytes, dpi / 96.0),
             FileKind::Image => image_svg::decode_raster(&self.bytes),
-            #[cfg(feature = "pixel-html")]
-            FileKind::Html | FileKind::Markdown => html_pixel::render_page(self, page, dpi),
-            #[cfg(not(feature = "pixel-html"))]
-            FileKind::Html | FileKind::Markdown => {
-                bail!(
-                    "{} pixel rendering requires the pixel-html feature",
-                    self.kind
-                )
+            FileKind::Markdown => {
+                bail!("markdown files are rendered as rich text and cannot be rendered as an image")
             }
+            FileKind::Html => bail!("html pixel rendering requires the cdp feature"),
             other => bail!("{other} files cannot be rendered as an image"),
         }
     }

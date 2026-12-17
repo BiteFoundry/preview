@@ -12,17 +12,19 @@ name = "preview"
 path = "src/main.rs"
 
 [features]
-default = ["tui", "mcp", "pixel-html"]
-pixel-html = ["preview-core/pixel-html"]
+default = ["tui", "mcp", "html-js", "svg-graphics"]
 tui = [
     "dep:bitefoundry-theme",
     "dep:bitefoundry-tui-chrome",
+    "dep:bitefoundry-tui-mouse",
     "dep:bitefoundry-tui-preview",
     "dep:ratatui",
     "dep:unicode-width",
     "bitefoundry-runtime/desktop",
 ]
 mcp = ["dep:base64", "dep:bitefoundry-mcp", "dep:tokio", "bitefoundry-runtime/cli"]
+html-js = ["tui", "bitefoundry-tui-preview/html-js"]
+svg-graphics = ["tui", "bitefoundry-tui-preview/html-graphics"]
 
 [dependencies]
 anyhow.workspace = true
@@ -32,6 +34,7 @@ bitefoundry-media.workspace = true
 bitefoundry-runtime.workspace = true
 bitefoundry-theme = { workspace = true, optional = true }
 bitefoundry-tui-chrome = { workspace = true, optional = true }
+bitefoundry-tui-mouse = { workspace = true, optional = true }
 bitefoundry-tui-preview = { workspace = true, optional = true }
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.29"

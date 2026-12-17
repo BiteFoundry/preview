@@ -1,5 +1,7 @@
 //! One-shot `cat`/`info`/`text`/`render` output to stdout.
 
+#[cfg(feature = "tui")]
+use std::borrow::Cow;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
@@ -10,6 +12,15 @@ use bitefoundry_media::{
     render_ansi_stdout_with_caps, render_halfblocks_rgba,
 };
 use bitefoundry_runtime::safe_text::{sanitize_terminal_inline, sanitize_terminal_text};
+#[cfg(feature = "tui")]
+use bitefoundry_theme::{
+    DEFAULT_OSC11_TIMEOUT, TerminalBrightness, TerminalColorTier, detect_terminal_tier,
+    probe_terminal_brightness,
+};
+#[cfg(feature = "tui")]
+use bitefoundry_tui_chrome::write_lines_ansi;
+#[cfg(feature = "tui")]
+use bitefoundry_tui_preview::HtmlTheme;
 use preview_core::{FileKind, RenderedPage, Source, code_data, html_md, io as pio, office};
 use serde_json::json;
 
@@ -162,6 +173,21 @@ pub fn cat(args: &CatArgs) -> Result<()> {
     let page = || source.render(page_index(args.page), args.dpi, &password);
     let mut out = io::stdout().lock();
     match format {
+        #[cfg(feature = "tui")]
+        CatFormat::Text if matches!(source.kind, FileKind::Html | FileKind::Markdown) => {
+            let tier = detect_terminal_tier();
+            let light = tty
+                && tier != TerminalColorTier::NoColor
+                && io::stdin().is_terminal()
+                && probe_terminal_brightness(DEFAULT_OSC11_TIMEOUT)
+                    == Some(TerminalBrightness::Light);
+            let theme = if light {
+                HtmlTheme::light()
+            } else {
+                HtmlTheme::dark()
+            };
+            write_rich_text(&mut out, &source, cols, tty, tier, &theme)?;
+        }
         CatFormat::Text => {
             let text = text_view(&source, &password, args.page, cols)?;
             out.write_all(sanitize_terminal_text(&text).as_bytes())?;
@@ -222,6 +248,30 @@ fn halfblock_size(page: &RenderedPage, cols: u16, rows: u16) -> (u16, u16) {
     (c as u16, (subrows / 2).max(1) as u16)
 }
 
+/// HTML/Markdown for `cat --format text`: styled ANSI on a color terminal, else plain text.
+#[cfg(feature = "tui")]
+fn write_rich_text(
+    out: &mut impl Write,
+    source: &Source,
+    width: u16,
+    tty: bool,
+    tier: TerminalColorTier,
+    theme: &HtmlTheme,
+) -> Result<()> {
+    if !tty || tier == TerminalColorTier::NoColor {
+        let text = html_md::rendered_text(source.kind, &source.text(), width);
+        out.write_all(sanitize_terminal_text(&text).as_bytes())?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    let mut lines = html_md::render(source.kind, &source.text(), width, theme).lines;
+    for span in lines.iter_mut().flat_map(|line| line.spans.iter_mut()) {
+        span.content = Cow::Owned(sanitize_terminal_inline(&span.content).into_owned());
+    }
+    write_lines_ansi(out, &lines, tier)?;
+    Ok(())
+}
+
 /// The document as text for `cat --format text`.
 fn text_view(source: &Source, password: &str, page: u32, width: u16) -> Result<String> {
     Ok(match source.kind {
@@ -249,4 +299,45 @@ fn text_view(source: &Source, password: &str, page: u32, width: u16) -> Result<S
         }
         _ => code_data::source_lines(source, true)?.join("\n"),
     })
+}
+
+#[cfg(all(test, feature = "tui"))]
+mod tests {
+    use super::*;
+
+    fn rich(kind: FileKind, raw: &str, tty: bool, tier: TerminalColorTier) -> String {
+        let source = Source::new(None, raw.as_bytes().to_vec(), Some(kind));
+        let mut out = Vec::new();
+        write_rich_text(&mut out, &source, 80, tty, tier, &HtmlTheme::dark()).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn rich_cat_styles_text_but_never_passes_embedded_escapes() {
+        let evil = "clip \x1b]52;c;YQ==\x07 and \x1b[31mred";
+        for (kind, raw) in [
+            (FileKind::Markdown, format!("# Title\n\n{evil}\n")),
+            (FileKind::Html, format!("<h1>Title</h1><p>{evil}</p>")),
+        ] {
+            let ansi = rich(kind, &raw, true, TerminalColorTier::TrueColor);
+            assert!(
+                ansi.contains("Title") && ansi.contains("\x1b[0m"),
+                "{ansi:?}"
+            );
+            assert!(
+                !ansi.contains("\x1b]52") && !ansi.contains("\x1b[31m"),
+                "{ansi:?}"
+            );
+            for (tty, tier) in [
+                (true, TerminalColorTier::NoColor),
+                (false, TerminalColorTier::TrueColor),
+            ] {
+                let plain = rich(kind, &raw, tty, tier);
+                assert!(
+                    plain.contains("Title") && !plain.contains('\x1b'),
+                    "{plain:?}"
+                );
+            }
+        }
+    }
 }

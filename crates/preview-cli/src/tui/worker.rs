@@ -4,109 +4,28 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-#[cfg(feature = "pixel-html")]
-use preview_core::html_pixel::{HtmlEngine, HtmlViewport};
 use preview_core::image_svg::{MAX_DECODED_RGBA_BYTES, MAX_IMAGE_DIM};
 use preview_core::pdf::{self, Pdf, RenderCache};
 use preview_core::{FileKind, RenderedPage, Source};
 
-/// Page RGBA kept for paging back and forth (PDF/SVG/image only; HTML is not stored here).
+/// Page RGBA kept for paging back and forth.
 pub const CACHE_BYTES: usize = 64 << 20;
 
-/// Pixel HTML/Markdown render request key.
-#[cfg(feature = "pixel-html")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HtmlKey {
-    pub doc: u64,
-    pub width: u32,
-    pub height: u32,
-    pub zoom_pct: u16,
-    pub scroll_y: u32,
-    pub dark: bool,
-    pub bg: [u8; 3],
-}
-
-#[cfg(feature = "pixel-html")]
-impl HtmlKey {
-    /// True when two requests differ at most in `scroll_y`.
-    pub fn same_frame_except_scroll(self, other: Self) -> bool {
-        self.doc == other.doc
-            && self.width == other.width
-            && self.height == other.height
-            && self.zoom_pct == other.zoom_pct
-            && self.dark == other.dark
-            && self.bg == other.bg
-    }
-
-    pub fn viewport(self) -> HtmlViewport {
-        HtmlViewport {
-            width: self.width,
-            height: self.height,
-            scale: f32::from(self.zoom_pct) / 100.0,
-            dark: self.dark,
-            bg: self.bg,
-        }
-    }
-}
-
-/// Document height and clamped scroll offset returned alongside a rendered HTML/Markdown frame.
-#[cfg(feature = "pixel-html")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HtmlMetrics {
-    pub content_height: u32,
-    pub applied_scroll_y: u32,
-}
-
-/// Render request key carried end-to-end between the UI and worker thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Key {
-    Page {
-        doc: u64,
-        page: usize,
-        dpi_bits: u32,
-    },
-    #[cfg(feature = "pixel-html")]
-    Html(HtmlKey),
-}
-
-impl Key {
-    pub fn page(doc: u64, page: usize, dpi: f32) -> Self {
-        Self::Page {
-            doc,
-            page,
-            dpi_bits: dpi.to_bits(),
-        }
-    }
-}
-
-/// Completed render payload returned to the UI.
-#[derive(Clone)]
-pub struct RenderOutput {
-    pub page: Arc<RenderedPage>,
-    #[cfg(feature = "pixel-html")]
-    pub html: Option<HtmlMetrics>,
-}
-
-impl RenderOutput {
-    fn from_page(page: Arc<RenderedPage>) -> Self {
-        Self {
-            page,
-            #[cfg(feature = "pixel-html")]
-            html: None,
-        }
-    }
-}
+/// Document id, 0-based page and requested dpi bits.
+pub type Key = (u64, usize, u32);
 
 struct Job {
     generation: u64,
-    key: Key,
+    doc: u64,
     source: Source,
+    page: usize,
+    dpi: f32,
 }
 
 struct Done {
     generation: u64,
     key: Key,
-    result: Result<RenderOutput, String>,
+    result: Result<Arc<RenderedPage>, String>,
 }
 
 /// UI-side handle: queues renders and collects their results.
@@ -116,8 +35,8 @@ pub struct Renderer {
     generation: u64,
     /// The page the UI is waiting for.
     wanted: Option<Key>,
-    /// The latest result for `wanted`, kept even when it is too large for the cache (or HTML).
-    current: Option<(Key, Result<RenderOutput, String>)>,
+    /// The latest result for `wanted`, kept even when it is too large for the cache.
+    current: Option<(Key, Result<Arc<RenderedPage>, String>)>,
     /// The page whose neighbours were last prefetched.
     prefetched: Option<Key>,
     pub cache: PageCache,
@@ -139,21 +58,18 @@ impl Renderer {
         }
     }
 
-    /// The rendered output for `key` once available; queues it (dropping older requests) otherwise.
-    /// The first time a PDF/page is shown its neighbours are prefetched, unless it was too large to
-    /// cache. HTML/Markdown frames are neither cached in [`PageCache`] nor prefetched.
+    /// The rendered page for `key` once available; queues it (dropping older requests) otherwise.
+    /// The first time a page is shown its neighbours are prefetched, unless it was too large to
+    /// cache.
     pub fn page(
         &mut self,
         source: &Source,
         key: Key,
         pages: usize,
-    ) -> Option<Result<RenderOutput, String>> {
+    ) -> Option<Result<Arc<RenderedPage>, String>> {
         let hit = match &self.current {
             Some((k, result)) if *k == key => Some(result.clone()),
-            _ if matches!(key, Key::Page { .. }) => {
-                self.cache.get(key).map(|p| Ok(RenderOutput::from_page(p)))
-            }
-            _ => None,
+            _ => self.cache.get(key).map(Ok),
         };
         let Some(hit) = hit else {
             if self.wanted != Some(key) {
@@ -164,24 +80,14 @@ impl Renderer {
             return None;
         };
         self.wanted = None;
-        if let Key::Page {
-            doc,
-            page,
-            dpi_bits,
-        } = key
-            && self.prefetched != Some(key)
-        {
+        if self.prefetched != Some(key) {
             self.prefetched = Some(key);
             self.generation += 1;
-            if hit.as_ref().is_ok_and(|o| o.page.rgba.len() <= CACHE_BYTES) {
+            let (doc, page, dpi) = key;
+            if hit.as_ref().is_ok_and(|p| p.rgba.len() <= CACHE_BYTES) {
                 for near in [page + 1, page.wrapping_sub(1)] {
-                    let near_key = Key::Page {
-                        doc,
-                        page: near,
-                        dpi_bits,
-                    };
-                    if near < pages && !self.cache.contains(near_key) {
-                        self.send(source, near_key);
+                    if near < pages && !self.cache.contains((doc, near, dpi)) {
+                        self.send(source, (doc, near, dpi));
                     }
                 }
             }
@@ -201,10 +107,8 @@ impl Renderer {
             if done.generation != self.generation {
                 continue;
             }
-            if matches!(done.key, Key::Page { .. })
-                && let Ok(out) = &done.result
-            {
-                self.cache.insert(done.key, out.page.clone());
+            if let Ok(page) = &done.result {
+                self.cache.insert(done.key, page.clone());
             }
             if self.wanted == Some(done.key) {
                 self.wanted = None;
@@ -215,105 +119,51 @@ impl Renderer {
         arrived
     }
 
-    fn send(&self, source: &Source, key: Key) {
+    fn send(&self, source: &Source, (doc, page, dpi): Key) {
         let _ = self.jobs.send(Job {
             generation: self.generation,
-            key,
+            doc,
             source: source.clone(),
+            page,
+            dpi: f32::from_bits(dpi),
         });
     }
 }
 
 fn work(rx: &Receiver<Job>, tx: &Sender<Done>, password: &str) {
     let mut queue = VecDeque::new();
-    #[cfg(feature = "pixel-html")]
-    let mut cached_html: Option<(u64, bool, HtmlEngine)> = None;
     while let Some(first) = next_job(rx, &mut queue) {
-        match first.key {
-            #[cfg(feature = "pixel-html")]
-            Key::Html(hk) => {
-                let viewport = hk.viewport();
-                let result = (|| -> anyhow::Result<RenderOutput> {
-                    let reuse = cached_html
-                        .as_ref()
-                        .is_some_and(|(doc, dark, _)| *doc == hk.doc && *dark == hk.dark);
-                    if !reuse {
-                        cached_html = None;
-                        let engine = HtmlEngine::open(&first.source, viewport)?;
-                        cached_html = Some((hk.doc, hk.dark, engine));
-                    }
-                    let (_, _, engine) = cached_html.as_mut().expect("engine initialized");
-                    let rendered = engine.render_at(viewport, hk.scroll_y, true)?;
-                    Ok(RenderOutput {
-                        page: Arc::new(rendered.page),
-                        html: Some(HtmlMetrics {
-                            content_height: rendered.content_height,
-                            applied_scroll_y: rendered.applied_scroll_y,
-                        }),
-                    })
-                })();
-                if !reply(tx, &first, result) {
+        if first.source.kind != FileKind::Pdf {
+            let result = first.source.render(first.page, first.dpi, password);
+            if !reply(tx, &first, result) {
+                return;
+            }
+            continue;
+        }
+        let pdf = match pdf::open_pdf(first.source.bytes.clone(), password) {
+            Ok(pdf) => pdf,
+            Err(err) => {
+                if !reply(tx, &first, Err(err)) {
                     return;
                 }
                 continue;
             }
-            Key::Page {
-                doc,
-                page,
-                dpi_bits,
-            } => {
-                #[cfg(feature = "pixel-html")]
-                {
-                    cached_html = None;
-                }
-                if first.source.kind != FileKind::Pdf {
-                    let result = first
-                        .source
-                        .render(page, f32::from_bits(dpi_bits), password)
-                        .map(|p| RenderOutput::from_page(Arc::new(p)));
-                    if !reply(tx, &first, result) {
-                        return;
-                    }
-                    continue;
-                }
-                let pdf = match pdf::open_pdf(first.source.bytes.clone(), password) {
-                    Ok(pdf) => pdf,
-                    Err(err) => {
-                        if !reply(tx, &first, Err(err)) {
-                            return;
-                        }
-                        continue;
-                    }
-                };
-                // The cache borrows `pdf`, so it lives for this document only and is dropped on switch.
-                let cache = RenderCache::new();
-                let mut job = Some(first);
-                while let Some(current) = job.take() {
-                    let (cur_doc, cur_page, cur_dpi) = match current.key {
-                        Key::Page {
-                            doc,
-                            page,
-                            dpi_bits,
-                        } => (doc, page, dpi_bits),
-                        #[cfg(feature = "pixel-html")]
-                        Key::Html(_) => {
-                            queue.push_front(current);
-                            break;
-                        }
-                    };
-                    if cur_doc != doc {
-                        queue.push_front(current);
-                        break;
-                    }
-                    let dpi = capped_dpi(&pdf, cur_page, f32::from_bits(cur_dpi));
-                    let result = pdf::render_page(&pdf, &cache, cur_page, dpi)
-                        .map(|p| RenderOutput::from_page(Arc::new(p)));
-                    if !reply(tx, &current, result) {
-                        return;
-                    }
-                    job = next_job(rx, &mut queue);
-                }
+        };
+        // The cache borrows `pdf`, so it lives for this document only and is dropped on switch.
+        let cache = RenderCache::new();
+        let doc = first.doc;
+        let mut job = Some(first);
+        while let Some(current) = job.take() {
+            if current.doc != doc {
+                queue.push_front(current);
+                break;
             }
+            let dpi = capped_dpi(&pdf, current.page, current.dpi);
+            let result = pdf::render_page(&pdf, &cache, current.page, dpi);
+            if !reply(tx, &current, result) {
+                return;
+            }
+            job = next_job(rx, &mut queue);
         }
     }
 }
@@ -329,11 +179,11 @@ fn next_job(rx: &Receiver<Job>, queue: &mut VecDeque<Job>) -> Option<Job> {
     queue.pop_front()
 }
 
-fn reply(tx: &Sender<Done>, job: &Job, result: anyhow::Result<RenderOutput>) -> bool {
+fn reply(tx: &Sender<Done>, job: &Job, result: anyhow::Result<RenderedPage>) -> bool {
     tx.send(Done {
         generation: job.generation,
-        key: job.key,
-        result: result.map_err(|err| format!("{err:#}")),
+        key: (job.doc, job.page, job.dpi.to_bits()),
+        result: result.map(Arc::new).map_err(|err| format!("{err:#}")),
     })
     .is_ok()
 }
@@ -407,61 +257,19 @@ mod tests {
 
     #[test]
     fn lru_evicts_oldest_and_skips_oversized_pages() {
-        let k = |p| Key::Page {
-            doc: 1,
-            page: p,
-            dpi_bits: 0,
-        };
         let mut cache = PageCache::new(100);
-        cache.insert(k(0), page(40));
-        cache.insert(k(1), page(40));
-        assert!(cache.get(k(0)).is_some(), "touch page 0");
-        cache.insert(k(2), page(40));
+        cache.insert((1, 0, 0), page(40));
+        cache.insert((1, 1, 0), page(40));
+        assert!(cache.get((1, 0, 0)).is_some(), "touch page 0");
+        cache.insert((1, 2, 0), page(40));
         assert!(
-            !cache.contains(k(1)),
+            !cache.contains((1, 1, 0)),
             "least recently used page 1 is evicted"
         );
-        assert!(cache.contains(k(0)) && cache.contains(k(2)));
+        assert!(cache.contains((1, 0, 0)) && cache.contains((1, 2, 0)));
         assert_eq!(cache.bytes, 80);
-        cache.insert(k(3), page(101));
-        assert!(!cache.contains(k(3)));
+        cache.insert((1, 3, 0), page(101));
+        assert!(!cache.contains((1, 3, 0)));
         assert_eq!(cache.bytes, 80, "an oversized page evicts nothing");
-    }
-
-    #[cfg(feature = "pixel-html")]
-    #[test]
-    fn html_frames_skip_page_cache_and_rerender_on_bg_change() {
-        let mut renderer = Renderer::new(String::new());
-        let src = Source::new(
-            Some("a.html".into()),
-            b"<html><body style=\"margin:0;background:transparent\"></body></html>".to_vec(),
-            None,
-        );
-        let run = |renderer: &mut Renderer, bg: [u8; 3]| {
-            let key = Key::Html(HtmlKey {
-                doc: 1,
-                width: 32,
-                height: 32,
-                zoom_pct: 100,
-                scroll_y: 0,
-                dark: true,
-                bg,
-            });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            loop {
-                if let Some(res) = renderer.page(&src, key, 1) {
-                    return (key, res.unwrap());
-                }
-                assert!(std::time::Instant::now() < deadline, "render timed out");
-                renderer.poll();
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        };
-        let (k1, r1) = run(&mut renderer, [10, 20, 30]);
-        assert!(!renderer.cache.contains(k1));
-        assert_eq!(&r1.page.rgba[0..4], &[10, 20, 30, 255]);
-        let (k2, r2) = run(&mut renderer, [40, 50, 60]);
-        assert!(!renderer.cache.contains(k2));
-        assert_eq!(&r2.page.rgba[0..4], &[40, 50, 60, 255]);
     }
 }

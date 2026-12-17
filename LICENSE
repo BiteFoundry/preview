@@ -96,24 +96,11 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## MPL-2.0 crates (source code availability — MPL-2.0 §3.2(a))
 
 The `preview` binary incorporates the following crates licensed under the
-Mozilla Public License 2.0 (https://www.mozilla.org/en-US/MPL/2.0/), or dual/triple
-licensed including MPL-2.0. Their source code is available on crates.io and at the
-upstream repositories listed below:
+Mozilla Public License 2.0 (https://www.mozilla.org/en-US/MPL/2.0/). Their source code is
+available on crates.io and at the upstream repositories listed below:
 
-- `app_units` `0.7.8` (`MPL-2.0`) — https://github.com/servo/app_units
-- `cssparser` `0.31.2`, `0.38.0` (`MPL-2.0`) — https://github.com/servo/rust-cssparser
-- `cssparser-macros` `0.6.1`, `0.7.1` (`MPL-2.0`) — https://github.com/servo/rust-cssparser
+- `cssparser` `0.31.2` (`MPL-2.0`) — https://github.com/servo/rust-cssparser
+- `cssparser-macros` `0.6.1` (`MPL-2.0`) — https://github.com/servo/rust-cssparser
 - `dtoa-short` `0.3.5` (`MPL-2.0`) — https://github.com/upsuper/dtoa-short
 - `option-ext` `0.2.0` (`MPL-2.0`) — https://github.com/soc/option-ext.git
 - `selectors` `0.25.0` (`MPL-2.0`) — https://github.com/servo/servo
-- `selectors` `0.43.0` (`MPL-2.0`) — https://github.com/servo/stylo
-- `stylo` `0.24.0` (`MPL-2.0`) — https://github.com/servo/stylo
-- `stylo_atoms` `0.24.0` (`MPL-2.0`) — https://github.com/servo/stylo
-- `stylo_derive` `0.24.0` (`MPL-2.0`) — https://github.com/servo/stylo
-- `stylo_dom` `0.24.0` (`MPL-2.0`) — https://github.com/servo/stylo
-- `stylo_static_prefs` `0.24.0` (`MPL-2.0`) — https://github.com/servo/stylo
-- `stylo_taffy` `0.3.0-beta.6` (`MIT OR Apache-2.0 OR MPL-2.0`) — https://github.com/dioxuslabs/blitz
-- `stylo_traits` `0.24.0` (`MPL-2.0`) — https://github.com/servo/stylo
-- `to_shmem` `0.8.0` (`MPL-2.0`) — https://github.com/servo/stylo
-- `to_shmem_derive` `0.3.0` (`MPL-2.0`) — https://github.com/servo/stylo
-- `uluru` `3.1.0` (`MPL-2.0`) — https://github.com/servo/uluru

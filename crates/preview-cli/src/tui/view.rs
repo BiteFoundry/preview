@@ -2,6 +2,8 @@
 
 use bitefoundry_runtime::safe_text::sanitize_terminal_inline;
 use bitefoundry_theme::{SemanticStyles, ThemeTokens, draw_theme_picker_layout};
+use bitefoundry_tui_chrome::text::truncate_width;
+use bitefoundry_tui_mouse::{ScrollbarGeom, ScrollbarStyle, divider_hit_rect, render_scrollbar};
 use bitefoundry_tui_preview::{
     ActivePixelGraphic, HtmlRenderContext, ImageRenderContext, PixelLayerPlacement,
     TerminalGraphicsCaps, render_html_preview_modal, render_image_preview_modal,
@@ -16,8 +18,6 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{App, Body, TextView};
-
-const TREE_WIDTH: u16 = 30;
 
 pub fn draw(
     frame: &mut Frame,
@@ -38,7 +38,7 @@ pub fn draw(
     .areas(area);
     let (tree, content) = if app.show_tree {
         let [tree, content] = Layout::horizontal([
-            Constraint::Length(TREE_WIDTH.min(body.width / 2)),
+            Constraint::Length(app.tree_width.min(body.width / 2)),
             Constraint::Fill(1),
         ])
         .areas(body);
@@ -47,6 +47,12 @@ pub fn draw(
         (Rect::ZERO, body)
     };
     (app.hits.tree, app.hits.content) = (tree, content);
+    app.hits.divider = if app.show_tree {
+        divider_hit_rect(tree.right().saturating_sub(1), tree.y, tree.height, 0)
+    } else {
+        Rect::ZERO
+    };
+    (app.hits.text, app.hits.text_scrollbar) = (Rect::ZERO, None);
     draw_tabs(frame, tab_bar, app, &t);
     if app.show_tree {
         draw_tree(frame, tree, app, &t);
@@ -68,21 +74,22 @@ pub fn draw(
             &t,
         ),
         Some(Body::Message(text) | Body::Office { text, .. }) => message(frame, content, text, &t),
-        Some(Body::Html(view)) => {
+        Some(Body::Html(state)) => {
             let ctx = HtmlRenderContext::new(&semantic)
                 .with_graphics_caps(caps)
                 .with_active_pixels(active);
-            app.hits.html = render_html_preview_modal(
-                frame.buffer_mut(),
-                content,
-                &mut view.state,
-                &ctx,
-                pixels,
-            );
+            app.hits.html =
+                render_html_preview_modal(frame.buffer_mut(), content, state, &ctx, pixels);
+            let scroll = usize::from(state.scroll_y());
+            app.selection
+                .record_and_highlight(frame.buffer_mut(), scroll, Style::default());
         }
         Some(Body::Visual(v)) if v.text.is_some() => {
             if let Some((view, _)) = &mut v.text {
-                draw_text(frame, content, view, &t);
+                (app.hits.text, app.hits.text_scrollbar) = draw_text(frame, content, view, &t);
+                let buf = frame.buffer_mut();
+                app.selection
+                    .record_and_highlight(buf, view.top, Style::default());
             }
         }
         Some(Body::Visual(v)) => {
@@ -103,7 +110,12 @@ pub fn draw(
                 draw_outline(frame, content, &v.outline, selected, &t);
             }
         }
-        Some(Body::Text(view)) => draw_text(frame, content, view, &t),
+        Some(Body::Text(view)) => {
+            (app.hits.text, app.hits.text_scrollbar) = draw_text(frame, content, view, &t);
+            let buf = frame.buffer_mut();
+            app.selection
+                .record_and_highlight(buf, view.top, Style::default());
+        }
     }
     draw_status(frame, status, app, &t);
     if let Some(picker) = &mut app.picker {
@@ -117,7 +129,7 @@ fn draw_tabs(frame: &mut Frame, area: Rect, app: &mut App, t: &ThemeTokens) {
     let mut x = area.x;
     let mut spans = Vec::new();
     for (i, tab) in app.tabs.iter().enumerate() {
-        let title = truncate(&sanitize_terminal_inline(&tab.title), 24);
+        let title = truncate_width(&sanitize_terminal_inline(&tab.title), 24);
         let label = format!(" {}:{title} ", i + 1);
         let width = (label.width() as u16).min(area.right().saturating_sub(x));
         let style = if i == app.active {
@@ -164,7 +176,7 @@ fn draw_tree(frame: &mut Frame, area: Rect, app: &mut App, t: &ThemeTokens) {
             _ if entry.is_dir => Style::new().fg(t.accent),
             _ => Style::new().fg(t.fg_primary),
         };
-        lines.push(Line::styled(truncate(&name, width), style));
+        lines.push(Line::styled(truncate_width(&name, width), style));
     }
     frame.render_widget(
         Paragraph::new(lines).style(Style::new().bg(t.bg_sidebar)),
@@ -172,7 +184,14 @@ fn draw_tree(frame: &mut Frame, area: Rect, app: &mut App, t: &ThemeTokens) {
     );
 }
 
-fn draw_text(frame: &mut Frame, area: Rect, view: &mut TextView, t: &ThemeTokens) {
+/// Draws a text view with line numbers and a scrollbar; returns the text pane (without the
+/// numbers) and the scrollbar.
+fn draw_text(
+    frame: &mut Frame,
+    area: Rect,
+    view: &mut TextView,
+    t: &ThemeTokens,
+) -> (Rect, Option<ScrollbarGeom>) {
     let height = usize::from(area.height);
     let gutter = view.lines.len().max(1).to_string().len() + 1;
     let width = usize::from(area.width).saturating_sub(gutter + 1).max(1);
@@ -219,6 +238,18 @@ fn draw_text(frame: &mut Frame, area: Rect, view: &mut TextView, t: &ThemeTokens
         }
     }
     frame.render_widget(Paragraph::new(rows).style(Style::new().bg(t.bg_code)), area);
+    let track = Rect::new(area.right().saturating_sub(1), area.y, 1, area.height);
+    let geom = ScrollbarGeom::new(track, view.lines.len(), height, view.top);
+    let style = Style::new().fg(t.fg_subtle);
+    render_scrollbar(
+        frame.buffer_mut(),
+        geom,
+        style,
+        style,
+        ScrollbarStyle::BareHairline,
+    );
+    let pane = Rect::new(area.x + gutter as u16, area.y, width as u16, area.height);
+    (pane, geom.is_scrollable().then_some(geom))
 }
 
 /// The PDF bookmark popover: indented titles with their page numbers.
@@ -240,7 +271,7 @@ fn draw_outline(
             let page = item.page.map_or(String::new(), |p| format!(" {p}"));
             let indent = "  ".repeat(usize::from(item.level.saturating_sub(1)));
             let room = inner.saturating_sub(page.width());
-            let title = truncate(&format!("{indent}{}", item.title), room);
+            let title = truncate_width(&format!("{indent}{}", item.title), room);
             let pad = " ".repeat(room.saturating_sub(title.width()));
             let style = if i == selected {
                 Style::new().fg(t.selection_fg).bg(t.selection_bg)
@@ -344,32 +375,10 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
         Some(Body::Visual(v)) if v.is_pdf() => {
             "[ ] page  g go to  O outline  F6 text  +/- zoom  p protocol  o open  q quit".into()
         }
-        #[cfg(feature = "pixel-html")]
-        Some(Body::Visual(v)) if v.html_scroll().is_some() => {
-            let h = v.html_scroll().expect("checked");
-            let max = h.content_height.saturating_sub(h.logical_h);
-            let pct = if max == 0 {
-                String::new()
-            } else {
-                format!(
-                    " ({}%)",
-                    (u64::from(h.scroll_y) * 100 / u64::from(max)).min(100)
-                )
-            };
-            format!(
-                "j/k scroll{pct}  +/- zoom  F6 text  m raw  p protocol  o open  r reload  q quit"
-            )
-        }
         Some(Body::Visual(_)) => {
             "[ ] page  +/- zoom  p protocol  o open  r reload  b files  q quit".into()
         }
         Some(Body::Office { app, .. }) => format!("e open in {app}  r reload  b files  q quit"),
-        #[cfg(feature = "pixel-html")]
-        Some(Body::Html(_)) => {
-            "F6 pixels  m rich/raw  Tab links  Enter follow  o open  r reload  b files  q quit"
-                .into()
-        }
-        #[cfg(not(feature = "pixel-html"))]
         Some(Body::Html(_)) => {
             "m rich/raw  Tab links  Enter follow  o open  r reload  b files  q quit".into()
         }
@@ -383,7 +392,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
         Span::styled(
             format!(
                 "{:<width$}",
-                truncate(&sanitize_terminal_inline(&left), width)
+                truncate_width(&sanitize_terminal_inline(&left), width)
             ),
             Style::new().fg(t.fg_muted),
         ),
@@ -408,24 +417,6 @@ fn message(frame: &mut Frame, area: Rect, text: &str, t: &ThemeTokens) {
             .style(Style::new().fg(t.fg_muted)),
         inner,
     );
-}
-
-fn truncate(s: &str, width: usize) -> String {
-    if s.width() <= width {
-        return s.to_owned();
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in s.chars() {
-        let w = ch.width().unwrap_or(0);
-        if used + w + 1 > width {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out.push('…');
-    out
 }
 
 fn truncate_left(s: &str, width: usize) -> String {
@@ -460,7 +451,7 @@ mod tests {
         assert_eq!(rows("가나다라", 0, 4, true), ["가나", "다라"]);
         assert_eq!(rows("가나다라", 2, 4, false), ["나다"]);
         assert_eq!(rows("abcdef", 0, 4, false), ["abcd"]);
-        assert_eq!(truncate("가나다라", 5), "가나…");
+        assert_eq!(truncate_width("가나다라", 5), "가나…");
         assert_eq!(truncate_left("C:/very/long/path", 8), "…ng/path");
     }
 }
