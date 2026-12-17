@@ -1,29 +1,33 @@
 //! Pure-Rust, UI-agnostic file preview engine for `BiteFoundry/preview` and `StackBite`.
 //!
-//! Intentionally depends on neither `crossterm`, `ratatui`, `tokio`, nor `rusqlite` so host
-//! workspaces with patched terminal crates can embed it directly or invoke the `preview` CLI.
+//! Takes bytes in and returns text, cells or RGBA pixels. Depends on neither `crossterm`,
+//! `ratatui`, `tokio` nor `rusqlite`, so hosts with patched terminal crates can embed it.
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+pub mod code_data;
+pub mod html_md;
+pub mod image_svg;
+pub mod io;
+pub mod office;
+pub mod pdf;
 
-use anyhow::{Context, Result, bail};
-use bitefoundry_html::{ContentKind, DomDocument, HtmlTheme, render_dom, sniff_content_kind};
-use hayro::hayro_interpret::font::GlyphRun;
-use hayro::hayro_interpret::hayro_syntax::LoadPdfError;
-use hayro::hayro_interpret::hayro_syntax::Pdf;
-use hayro::hayro_interpret::{
-    BlendMode, ClipPath, Context as InterpretContext, Device, DrawMode, DrawProps, Image,
-    ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask, interpret_page,
-};
-use hayro::kurbo::{Affine, BezPath, Rect};
-use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::{PixmapSettings, RenderCache, RenderSettings};
+use std::borrow::Cow;
+use std::io::Read as _;
+use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{Result, bail};
+use bitefoundry_html::{ContentKind, looks_like_svg_bytes, sniff_content_kind};
+use bitefoundry_runtime::safe_text::sanitize_terminal_text;
 use serde::Serialize;
 
+/// Default rasterization density for PDF pages (SVG uses `dpi / 96`).
 pub const DEFAULT_DPI: f32 = 150.0;
+/// Largest accepted `--dpi`.
 pub const MAX_DPI: f32 = 300.0;
 
+/// Detected (or `--as`-forced) content kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileKind {
@@ -32,183 +36,339 @@ pub enum FileKind {
     Markdown,
     Svg,
     Image,
+    Csv,
+    Tsv,
+    Json,
+    Code,
     Text,
+    Office,
     Binary,
 }
 
+impl FileKind {
+    pub const ALL: [FileKind; 12] = [
+        Self::Pdf,
+        Self::Html,
+        Self::Markdown,
+        Self::Svg,
+        Self::Image,
+        Self::Csv,
+        Self::Tsv,
+        Self::Json,
+        Self::Code,
+        Self::Text,
+        Self::Office,
+        Self::Binary,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pdf => "pdf",
+            Self::Html => "html",
+            Self::Markdown => "markdown",
+            Self::Svg => "svg",
+            Self::Image => "image",
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Json => "json",
+            Self::Code => "code",
+            Self::Text => "text",
+            Self::Office => "office",
+            Self::Binary => "binary",
+        }
+    }
+
+    /// Kinds rendered to pixels (`render`, halfblock/Kitty/Sixel/iTerm2 output).
+    pub fn is_visual(self) -> bool {
+        matches!(self, Self::Pdf | Self::Svg | Self::Image)
+    }
+}
+
+impl std::fmt::Display for FileKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for FileKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.to_ascii_lowercase();
+        let alias = match s.as_str() {
+            "md" => "markdown",
+            "htm" => "html",
+            "png" | "jpeg" | "jpg" | "gif" | "webp" | "bmp" | "ico" | "tiff" => "image",
+            "txt" | "plain" => "text",
+            "yaml" | "yml" | "xml" | "toml" => "code",
+            other => other,
+        };
+        Self::ALL
+            .into_iter()
+            .find(|k| k.as_str() == alias)
+            .ok_or_else(|| {
+                let names: Vec<_> = Self::ALL.iter().map(|k| k.as_str()).collect();
+                format!("unknown kind '{s}' (expected one of: {})", names.join(", "))
+            })
+    }
+}
+
+/// Heading or bookmark entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutlineItem {
+    pub level: u8,
+    pub title: String,
+}
+
+/// Summary returned by `preview info`.
 #[derive(Debug, Clone, Serialize)]
 pub struct FileInfo {
     pub kind: FileKind,
     pub bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub pages: Option<usize>,
+    pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub encrypted: Option<bool>,
+    pub pages: Option<usize>,
+    /// Pixels for images/SVG, points for the first PDF page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// PDF could not be opened because it needs a (different) password.
+    pub locked: bool,
+    /// PDF cannot be opened without a password.
+    pub password_required: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outline: Vec<OutlineItem>,
 }
 
+/// Text returned by [`Source::extract_text`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtractedText {
+    pub text: String,
+    /// The text was cut at `max_chars`.
+    pub truncated: bool,
+}
+
+/// Straight (non-premultiplied) RGBA8 pixels, `width * height * 4` bytes.
 #[derive(Debug, Clone)]
 pub struct RenderedPage {
     pub width: u32,
     pub height: u32,
-    /// Straight RGBA8 pixels over opaque white background (`width * height * 4`).
     pub rgba: Vec<u8>,
 }
 
-pub fn sniff(name: Option<&str>, bytes: &[u8]) -> FileKind {
+impl RenderedPage {
+    /// Encodes the pixels as PNG.
+    pub fn to_png(&self) -> Result<Vec<u8>> {
+        use image::ImageEncoder;
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out).write_image(
+            &self.rgba,
+            self.width,
+            self.height,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        Ok(out)
+    }
+}
+
+/// An input document: its display name (format hint only), raw bytes and kind.
+#[derive(Debug, Clone)]
+pub struct Source {
+    pub name: Option<String>,
+    pub bytes: Arc<Vec<u8>>,
+    pub kind: FileKind,
+}
+
+impl Source {
+    /// Sniffs the kind unless `kind` forces one.
+    pub fn new(name: Option<String>, bytes: Vec<u8>, kind: Option<FileKind>) -> Self {
+        let kind = kind.unwrap_or_else(|| sniff(name.as_deref(), &bytes, false));
+        Self {
+            name,
+            bytes: Arc::new(bytes),
+            kind,
+        }
+    }
+
+    /// Lossy UTF-8 text with any BOM removed.
+    pub fn text(&self) -> Cow<'_, str> {
+        let bytes = self
+            .bytes
+            .strip_prefix(b"\xEF\xBB\xBF")
+            .unwrap_or(&self.bytes);
+        String::from_utf8_lossy(bytes)
+    }
+
+    pub fn info(&self, password: &str) -> Result<FileInfo> {
+        let mut info = FileInfo {
+            kind: self.kind,
+            bytes: self.bytes.len(),
+            name: self.name.clone(),
+            pages: None,
+            width: None,
+            height: None,
+            locked: false,
+            password_required: false,
+            outline: Vec::new(),
+        };
+        match self.kind {
+            FileKind::Pdf => {
+                let pdf = pdf::inspect(self.bytes.clone(), password)?;
+                info.pages = pdf.pages;
+                (info.width, info.height) = (pdf.width, pdf.height);
+                info.locked = pdf.locked;
+                info.password_required = pdf.password_required;
+            }
+            FileKind::Image => {
+                let (w, h) = image_svg::raster_dimensions(&self.bytes)?;
+                (info.width, info.height) = (Some(w), Some(h));
+            }
+            FileKind::Svg => {
+                let (w, h) = image_svg::svg_dimensions(&self.bytes)?;
+                (info.width, info.height) = (Some(w), Some(h));
+            }
+            FileKind::Html | FileKind::Markdown => {
+                info.outline = html_md::outline(self.kind, &self.text());
+            }
+            _ => {}
+        }
+        Ok(info)
+    }
+
+    /// Terminal-safe text of the document, cut at `max_chars` characters. `pages` is a 0-based
+    /// inclusive PDF page range (all pages when `None`); `width` wraps rendered HTML/Markdown.
+    pub fn extract_text(
+        &self,
+        password: &str,
+        pages: Option<(usize, usize)>,
+        width: u16,
+        max_chars: usize,
+    ) -> Result<ExtractedText> {
+        let text = match self.kind {
+            FileKind::Pdf => {
+                let pdf = pdf::open_pdf(self.bytes.clone(), password)?;
+                let count = pdf.pages().len();
+                let (first, last) = pages.unwrap_or((0, count.saturating_sub(1)));
+                let mut out = String::new();
+                for index in first..=last {
+                    if index > first {
+                        out.push_str("\n\n");
+                    }
+                    out.push_str(&pdf::extract_text(&pdf, index)?);
+                    if out.len() > max_chars.saturating_mul(4) {
+                        break;
+                    }
+                }
+                out
+            }
+            FileKind::Html | FileKind::Markdown => {
+                html_md::rendered_text(self.kind, &self.text(), width)
+            }
+            FileKind::Image | FileKind::Svg | FileKind::Office | FileKind::Binary => {
+                bail!("{} files have no extractable text", self.kind)
+            }
+            _ => self.text().into_owned(),
+        };
+        let clean = sanitize_terminal_text(&text);
+        let truncated = clean.chars().nth(max_chars).is_some();
+        let text = match clean.char_indices().nth(max_chars) {
+            Some((cut, _)) => clean[..cut].to_owned(),
+            None => clean.into_owned(),
+        };
+        Ok(ExtractedText { text, truncated })
+    }
+
+    /// Renders one 0-based page (PDF) or the whole image (SVG/raster) to RGBA.
+    pub fn render(&self, page: usize, dpi: f32, password: &str) -> Result<RenderedPage> {
+        if !(dpi.is_finite() && dpi > 0.0 && dpi <= MAX_DPI) {
+            bail!("--dpi must be a number in (0, {MAX_DPI}]");
+        }
+        match self.kind {
+            FileKind::Pdf => {
+                let pdf = pdf::open_pdf(self.bytes.clone(), password)?;
+                let cache = hayro::RenderCache::new();
+                pdf::render_page(&pdf, &cache, page, dpi)
+            }
+            FileKind::Svg => image_svg::render_svg(&self.bytes, dpi / 96.0),
+            FileKind::Image => image_svg::decode_raster(&self.bytes),
+            other => bail!("{other} files cannot be rendered as an image"),
+        }
+    }
+}
+
+/// Classifies content from its bytes first and its name second. Set `is_truncated_sample`
+/// when `bytes` is only a prefix of the file (for example a 512-byte directory-listing sniff).
+pub fn sniff(name: Option<&str>, bytes: &[u8], is_truncated_sample: bool) -> FileKind {
+    if bytes.starts_with(b"\x00\x00\x01\x00")
+        || bytes.starts_with(b"II*\x00")
+        || bytes.starts_with(b"MM\x00*")
+    {
+        return FileKind::Image;
+    }
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut head = Vec::new();
+        let _ = flate2::read::GzDecoder::new(bytes)
+            .take(512)
+            .read_to_end(&mut head);
+        if looks_like_svg_bytes(&head) {
+            return FileKind::Svg;
+        }
+    }
     match sniff_content_kind(None, name, Some(bytes)) {
         ContentKind::Pdf => FileKind::Pdf,
         ContentKind::Html => FileKind::Html,
         ContentKind::Markdown => FileKind::Markdown,
         ContentKind::Svg => FileKind::Svg,
         ContentKind::RasterImage => FileKind::Image,
-        ContentKind::PlainText => FileKind::Text,
-        ContentKind::Binary => FileKind::Binary,
-    }
-}
-
-pub fn open_pdf(bytes: Vec<u8>, password: &str) -> Result<Pdf> {
-    match Pdf::new_with_password(Arc::new(bytes), password) {
-        Ok(pdf) => Ok(pdf),
-        Err(LoadPdfError::Decryption(e)) => bail!("encrypted PDF ({e:?})"),
-        Err(LoadPdfError::Invalid) => bail!("invalid or corrupt PDF"),
-    }
-}
-
-pub fn inspect_pdf(bytes: Vec<u8>, password: &str) -> Result<FileInfo> {
-    let len = bytes.len();
-    match Pdf::new_with_password(Arc::new(bytes), password) {
-        Ok(pdf) => {
-            let pages = pdf.pages();
-            let (w, h) = pages
-                .first()
-                .map(|p| {
-                    let (pw, ph) = p.render_dimensions();
-                    (Some(pw.round() as u32), Some(ph.round() as u32))
-                })
-                .unwrap_or((None, None));
-            Ok(FileInfo {
-                kind: FileKind::Pdf,
-                bytes: len,
-                pages: Some(pages.len()),
-                encrypted: Some(false),
-                width: w,
-                height: h,
-            })
+        ContentKind::PlainText => text_kind(name),
+        ContentKind::Binary => {
+            let ext = extension(name);
+            if office::is_office(name, bytes) {
+                FileKind::Office
+            } else if matches!(ext.as_str(), "ico" | "tif" | "tiff") {
+                FileKind::Image
+            } else if is_cut_utf8(bytes, is_truncated_sample) {
+                text_kind(name)
+            } else {
+                FileKind::Binary
+            }
         }
-        Err(LoadPdfError::Decryption(_)) => Ok(FileInfo {
-            kind: FileKind::Pdf,
-            bytes: len,
-            pages: None,
-            encrypted: Some(true),
-            width: None,
-            height: None,
-        }),
-        Err(LoadPdfError::Invalid) => bail!("invalid or corrupt PDF"),
     }
 }
 
-pub fn render_pdf_page(pdf: &Pdf, page_index: usize, dpi: f32) -> Result<RenderedPage> {
-    let pages = pdf.pages();
-    let page = pages
-        .get(page_index)
-        .with_context(|| format!("page {} out of range (1..={})", page_index + 1, pages.len()))?;
-    let scale = dpi.clamp(18.0, MAX_DPI) / 72.0;
-    let cache = RenderCache::new();
-    let pixmap = hayro::render(
-        page,
-        &cache,
-        &InterpreterSettings::default(),
-        &RenderSettings::default(),
-        &PixmapSettings {
-            x_scale: scale,
-            y_scale: scale,
-            bg_color: WHITE,
-        },
-    );
-    Ok(RenderedPage {
-        width: u32::from(pixmap.width()),
-        height: u32::from(pixmap.height()),
-        // Over opaque WHITE, premultiplied RGBA8 has alpha == 255 everywhere and equals straight RGBA8.
-        rgba: pixmap.data_as_u8_slice().to_vec(),
+/// A UTF-8 sample that is valid except for a multibyte character cut at its end.
+fn is_cut_utf8(bytes: &[u8], is_truncated_sample: bool) -> bool {
+    let sample = &bytes[..bytes.len().min(4096)];
+    !sample.contains(&0)
+        && (is_truncated_sample || bytes.len() >= 4096)
+        && matches!(std::str::from_utf8(sample), Err(e) if e.error_len().is_none())
+}
+
+fn extension(name: Option<&str>) -> String {
+    name.and_then(|n| n.rsplit_once('.'))
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn text_kind(name: Option<&str>) -> FileKind {
+    match extension(name).as_str() {
+        "csv" => FileKind::Csv,
+        "tsv" | "tab" => FileKind::Tsv,
+        "json" | "jsonl" | "geojson" => FileKind::Json,
+        "" | "txt" | "text" | "log" => FileKind::Text,
+        _ => FileKind::Code,
+    }
+}
+
+/// System font database loaded once and shared by the PDF and SVG renderers.
+pub fn shared_fontdb() -> Arc<fontdb::Database> {
+    static DB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
     })
-}
-
-pub fn extract_pdf_page_text(pdf: &Pdf, page_index: usize) -> Result<String> {
-    let pages = pdf.pages();
-    let page = pages
-        .get(page_index)
-        .with_context(|| format!("page {} out of range (1..={})", page_index + 1, pages.len()))?;
-    let cache = InterpreterCache::new();
-    let (w, h) = page.render_dimensions();
-    let target = Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
-    let mut ctx = InterpretContext::new(
-        Affine::IDENTITY,
-        target,
-        &cache,
-        page.xref(),
-        InterpreterSettings::default(),
-    );
-    let mut dev = TextDevice::default();
-    interpret_page(page, &mut ctx, &mut dev);
-    Ok(dev.out)
-}
-
-#[derive(Default)]
-struct TextDevice {
-    out: String,
-    last_y: Option<f64>,
-    last_x_end: Option<f64>,
-}
-
-impl Device<'_> for TextDevice {
-    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'_>, _: &DrawMode) {}
-    fn push_clip_path(&mut self, _: &ClipPath) {}
-    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode, _: bool, _: bool) {}
-    fn draw_image(&mut self, _: Image<'_, '_>, _: ImageDrawProps<'_>) {}
-    fn pop_clip(&mut self) {}
-    fn pop_transparency_group(&mut self) {}
-
-    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, '_>, _: DrawProps<'_>, _: &DrawMode) {
-        for g in run.glyphs() {
-            let Some(u) = g.as_unicode() else {
-                continue;
-            };
-            let coeffs = g.transform().as_coeffs();
-            let (x, y) = (coeffs[4], coeffs[5]);
-            if let Some(py) = self.last_y
-                && (y - py).abs() > 2.0
-                && !self.out.ends_with('\n')
-            {
-                self.out.push('\n');
-            } else if let Some(px) = self.last_x_end
-                && x - px > coeffs[0].abs().max(6.0) * 1.15
-                && !self.out.ends_with([' ', '\n'])
-            {
-                self.out.push(' ');
-            }
-            match u {
-                hayro_cmap::BfString::Char(c) => self.out.push(c),
-                hayro_cmap::BfString::String(s) => self.out.push_str(&s),
-            }
-            self.last_y = Some(y);
-            self.last_x_end = Some(x);
-        }
-    }
-}
-
-pub fn render_html_lines(html: &str, width: u16) -> usize {
-    let doc = DomDocument::parse(html);
-    let rendered = render_dom(&doc, width, &HtmlTheme::dark(), None, None, false);
-    rendered.lines.len()
-}
-
-pub fn encode_png(page: &RenderedPage) -> Result<Vec<u8>> {
-    use image::{ImageEncoder, codecs::png::PngEncoder};
-    let mut out = Vec::new();
-    PngEncoder::new(&mut out).write_image(&page.rgba, page.width, page.height, image::ExtendedColorType::Rgba8)?;
-    Ok(out)
+    .clone()
 }

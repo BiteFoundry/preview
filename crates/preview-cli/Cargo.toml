@@ -5,13 +5,33 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Terminal file preview CLI/TUI/MCP binary."
+description = "Terminal previewer for PDF, HTML, Markdown, SVG, images, code and data, with tabs, hot reload and stdin pipes."
 
 [[bin]]
 name = "preview"
 path = "src/main.rs"
 
+[features]
+default = ["tui"]
+tui = [
+    "dep:bitefoundry-theme",
+    "dep:bitefoundry-tui-chrome",
+    "dep:bitefoundry-tui-preview",
+    "dep:ratatui",
+    "dep:unicode-width",
+    "bitefoundry-runtime/desktop",
+]
+
 [dependencies]
 anyhow.workspace = true
+bitefoundry-media.workspace = true
+bitefoundry-runtime.workspace = true
+bitefoundry-theme = { workspace = true, optional = true }
+bitefoundry-tui-chrome = { workspace = true, optional = true }
+bitefoundry-tui-preview = { workspace = true, optional = true }
+clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.29"
 preview-core.workspace = true
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"], optional = true }
 serde_json.workspace = true
+unicode-width = { version = "0.2", optional = true }
