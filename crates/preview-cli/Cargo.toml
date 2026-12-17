@@ -12,7 +12,8 @@ name = "preview"
 path = "src/main.rs"
 
 [features]
-default = ["tui", "mcp"]
+default = ["tui", "mcp", "pixel-html"]
+pixel-html = ["preview-core/pixel-html"]
 tui = [
     "dep:bitefoundry-theme",
     "dep:bitefoundry-tui-chrome",

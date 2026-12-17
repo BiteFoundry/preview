@@ -43,6 +43,36 @@ pub fn raster_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
         .into_dimensions()?)
 }
 
+/// Checks a raster decoder's dimensions and output buffer size against [`MAX_IMAGE_DIM`] and
+/// [`MAX_DECODED_RGBA_BYTES`].
+fn check_decoder_budget(width: u32, height: u32, total_bytes: u64) -> Result<()> {
+    check_pixel_budget(width, height)?;
+    if total_bytes > MAX_DECODED_RGBA_BYTES {
+        bail!("image {width}x{height} exceeds the {MAX_DECODED_RGBA_BYTES}-byte pixel budget");
+    }
+    Ok(())
+}
+
+/// Checks a candidate raster payload's header and returns its RGBA8 size (`width * height * 4`).
+///
+/// Returns `Ok(None)` when `bytes` does not decode as a recognized raster header so non-image
+/// assets sharing short magic prefixes (such as `BM` or `P1` in CSS/HTML) are not rejected here.
+#[cfg(feature = "pixel-html")]
+pub(crate) fn check_raster_rgba_bytes(bytes: &[u8]) -> Result<Option<u64>> {
+    let Ok(reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
+        return Ok(None);
+    };
+    if reader.format().is_none() {
+        return Ok(None);
+    }
+    let Ok(decoder) = reader.into_decoder() else {
+        return Ok(None);
+    };
+    let (width, height) = decoder.dimensions();
+    check_decoder_budget(width, height, decoder.total_bytes())?;
+    Ok(Some(u64::from(width) * u64::from(height) * 4))
+}
+
 /// Decodes a raster image to straight RGBA8 after checking its header against the budget.
 pub fn decode_raster(bytes: &[u8]) -> Result<RenderedPage> {
     let decoder = ImageReader::new(Cursor::new(bytes))
@@ -50,7 +80,7 @@ pub fn decode_raster(bytes: &[u8]) -> Result<RenderedPage> {
         .into_decoder()
         .context("unsupported or corrupt image")?;
     let (width, height) = decoder.dimensions();
-    check_pixel_budget(width, height)?;
+    check_decoder_budget(width, height, decoder.total_bytes())?;
     let rgba = DynamicImage::from_decoder(decoder)?.into_rgba8();
     Ok(RenderedPage {
         width,

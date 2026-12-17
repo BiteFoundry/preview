@@ -7,6 +7,8 @@
 
 pub mod code_data;
 pub mod html_md;
+#[cfg(feature = "pixel-html")]
+pub mod html_pixel;
 pub mod image_svg;
 pub mod io;
 pub mod office;
@@ -14,6 +16,7 @@ pub mod pdf;
 
 use std::borrow::Cow;
 use std::io::Read as _;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 
@@ -182,12 +185,14 @@ impl RenderedPage {
     }
 }
 
-/// An input document: its display name (format hint only), raw bytes and kind.
+/// An input document: its display name (format hint only), raw bytes, kind and optional base
+/// directory used to resolve local HTML/Markdown sub-resources.
 #[derive(Debug, Clone)]
 pub struct Source {
     pub name: Option<String>,
     pub bytes: Arc<Vec<u8>>,
     pub kind: FileKind,
+    pub base_dir: Option<PathBuf>,
 }
 
 impl Source {
@@ -198,7 +203,15 @@ impl Source {
             name,
             bytes: Arc::new(bytes),
             kind,
+            base_dir: None,
         }
+    }
+
+    /// Sets the directory used to resolve relative HTML/Markdown assets (must be an absolute local
+    /// directory without `..` segments; invalid or UNC directories are ignored at render time).
+    pub fn with_base_dir(mut self, dir: PathBuf) -> Self {
+        self.base_dir = Some(dir);
+        self
     }
 
     /// Lossy UTF-8 text with any BOM removed.
@@ -294,7 +307,8 @@ impl Source {
         Ok(ExtractedText { text, truncated })
     }
 
-    /// Renders one 0-based page (PDF) or the whole image (SVG/raster) to RGBA.
+    /// Renders one 0-based page (PDF, or HTML/Markdown when `pixel-html` is enabled) or the whole
+    /// image (SVG/raster) to straight RGBA8.
     pub fn render(&self, page: usize, dpi: f32, password: &str) -> Result<RenderedPage> {
         if !(dpi.is_finite() && dpi > 0.0 && dpi <= MAX_DPI) {
             bail!("--dpi must be a number in (0, {MAX_DPI}]");
@@ -307,6 +321,15 @@ impl Source {
             }
             FileKind::Svg => image_svg::render_svg(&self.bytes, dpi / 96.0),
             FileKind::Image => image_svg::decode_raster(&self.bytes),
+            #[cfg(feature = "pixel-html")]
+            FileKind::Html | FileKind::Markdown => html_pixel::render_page(self, page, dpi),
+            #[cfg(not(feature = "pixel-html"))]
+            FileKind::Html | FileKind::Markdown => {
+                bail!(
+                    "{} pixel rendering requires the pixel-html feature",
+                    self.kind
+                )
+            }
             other => bail!("{other} files cannot be rendered as an image"),
         }
     }

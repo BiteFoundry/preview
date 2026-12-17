@@ -29,9 +29,13 @@ Encrypted PDFs: `--password-env VAR` reads the password from an environment vari
 TUI prompts for it. Passwords are never taken on the command line.
 
 TUI keys for PDFs: `[` `]` page, `g` go to page, `O` outline, `F6` text view, `+`/`-` zoom,
-`/` search, `p` image protocol, `o` open externally, `q` quit. `.docx`/`.xlsx`/`.pptx` files open
+`/` search, `p` image protocol, `o` open externally, `q` quit. HTML and Markdown open in the
+offline, no-JS pixel CSS renderer on pixel-capable terminals (`F6` toggles the cell view, `m`
+switches to raw source, `j`/`k`/wheel scroll, `+`/`-` reflow zoom; `--mode pixel` forces pixels on
+half-block terminals, and `--text-ui` forces the text UI). `.docx`/`.xlsx`/`.pptx` files open
 in the BiteFoundry `docx`/`xlsx`/`pptx` apps with `e` when they are installed.
-`--text-ui` forces a text-only UI (for terminals without graphics).
+`preview cat` prints HTML and Markdown as text by default; pass `--format image|halfblock|halfblock-json`
+for pixels.
 
 ## MCP
 
@@ -47,9 +51,9 @@ names are refused):
 | `inspect_file` | kind, size, pages, lock state, PDF metadata, outline (paged by `outline_offset`) |
 | `read_text` | text, paged by `offset`/`max_chars` (characters) |
 | `search_file` | matching lines, with page numbers for PDFs |
-| `render_page` | base64 PNG of a PDF page, SVG or image (dpi ≤ 300, PNG ≤ 4 MiB) |
+| `render_page` | base64 PNG of a PDF page, HTML/Markdown page (`1024×768` CSS px scaled by `dpi / 96`), SVG or image (dpi ≤ 300, PNG ≤ 4 MiB) |
 | `list_dir` | sorted entries with their detected kind |
 
 ## License
 
-MIT, with the third-party notices for bundled PDF font and CMap data in [LICENSE](LICENSE).
+MIT, with third-party notices (including bundled PDF font/CMap data and MPL-2.0 source links) in [LICENSE](LICENSE).
