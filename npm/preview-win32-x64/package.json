@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/preview-win32-x64",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Prebuilt preview binary for Windows x64",
   "repository": {
     "type": "git",
