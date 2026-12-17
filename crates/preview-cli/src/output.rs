@@ -78,6 +78,15 @@ pub fn info(args: &InfoArgs) -> Result<()> {
         writeln!(out, "locked: {}", info.locked)?;
         writeln!(out, "password_required: {}", info.password_required)?;
     }
+    for (label, value) in [
+        ("title", &info.title),
+        ("author", &info.author),
+        ("subject", &info.subject),
+    ] {
+        if let Some(value) = value {
+            writeln!(out, "{label}: {value}")?;
+        }
+    }
     if let Some(app) = info.name.as_deref().and_then(office::office_app) {
         writeln!(out, "app: {app}")?;
     }
@@ -85,7 +94,10 @@ pub fn info(args: &InfoArgs) -> Result<()> {
         writeln!(out, "outline:")?;
         for item in &info.outline {
             let indent = "  ".repeat(usize::from(item.level));
-            writeln!(out, "{indent}{}", item.title)?;
+            match item.page {
+                Some(page) => writeln!(out, "{indent}{} (p. {page})", item.title)?,
+                None => writeln!(out, "{indent}{}", item.title)?,
+            }
         }
     }
     Ok(())

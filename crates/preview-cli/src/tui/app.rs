@@ -9,6 +9,7 @@ use bitefoundry_media::{
     color_to_rgb, decode_and_render_for_protocol, encode_png_rgba_fast,
 };
 use bitefoundry_runtime::desktop::{open_external_url, open_local_file};
+use bitefoundry_runtime::safe_text::sanitize_terminal_text;
 use bitefoundry_runtime::safe_text::{is_openable_url, sanitize_terminal_inline};
 use bitefoundry_runtime::watch::FileStamp;
 use bitefoundry_theme::{
@@ -23,9 +24,10 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use preview_core::code_data::{self, Highlighter};
-use preview_core::{FileKind, Source, io as pio, office};
+use preview_core::{FileKind, OutlineItem, Source, io as pio, office, pdf};
 use ratatui::layout::{Position, Rect};
 
+use super::worker::Renderer;
 use crate::cli::{SourceOpts, TuiArgs};
 use crate::output;
 
@@ -50,6 +52,9 @@ pub struct App {
     dpi: f32,
     first_page: usize,
     next_id: u64,
+    renderer: Option<Renderer>,
+    /// Office app name, its binary and the canonical file to open once the TUI is suspended.
+    pub handoff: Option<(&'static str, PathBuf, PathBuf)>,
 }
 
 /// Screen regions from the last frame, for mouse hit-testing.
@@ -75,6 +80,7 @@ pub enum Body {
     Html(Box<HtmlPreviewState>),
     Visual(Box<Visual>),
     Text(Box<TextView>),
+    Office { app: &'static str, text: String },
     Message(String),
 }
 
@@ -83,8 +89,15 @@ pub struct Visual {
     id: u64,
     source: Source,
     pub state: ImagePreviewState,
-    png: Option<(usize, Vec<u8>)>,
+    png: Option<(super::worker::Key, Vec<u8>)>,
     pub rendered: Option<(String, RenderedTerminalImage)>,
+    pub outline: Vec<OutlineItem>,
+    /// Extracted text shown instead of pixels (`F6`), with the first line of each page.
+    pub text: Option<(Box<TextView>, Vec<usize>)>,
+    /// Page number being typed after `g`.
+    pub jump: Option<String>,
+    /// Selected bookmark while the outline popover (`O`) is open.
+    pub toc: Option<usize>,
 }
 
 pub struct TextView {
@@ -146,6 +159,8 @@ impl App {
             dpi: args.dpi,
             first_page: args.page as usize - 1,
             next_id: 0,
+            renderer: None,
+            handoff: None,
         })
     }
 
@@ -235,14 +250,11 @@ impl App {
                 Body::Html(Box::new(state))
             }
             FileKind::Pdf | FileKind::Svg | FileKind::Image => {
-                let pages = match source.kind {
-                    FileKind::Pdf => source
-                        .info(&self.password)
-                        .ok()
-                        .and_then(|i| i.pages)
-                        .unwrap_or(1),
-                    _ => 1,
-                };
+                let info = (source.kind == FileKind::Pdf)
+                    .then(|| source.info(&self.password).ok())
+                    .flatten();
+                let pages = info.as_ref().and_then(|i| i.pages).unwrap_or(1);
+                let outline = info.map(|i| i.outline).unwrap_or_default();
                 let state = ImagePreviewState::new(
                     title,
                     self.first_page.min(pages.saturating_sub(1)),
@@ -258,6 +270,10 @@ impl App {
                     state,
                     png: None,
                     rendered: None,
+                    outline,
+                    text: None,
+                    jump: None,
+                    toc: None,
                 }))
             }
             FileKind::Office => {
@@ -266,10 +282,16 @@ impl App {
                     .as_deref()
                     .and_then(office::office_app)
                     .unwrap_or("docx");
-                Body::Message(format!(
-                    "Office document ({} bytes).\n\nOpen it with the BiteFoundry {app} app; handing it off from here is not available yet.",
+                let action = if is_file {
+                    format!("Press e or Enter to open it in the BiteFoundry {app} app.")
+                } else {
+                    format!("Save it to a file to open it in the BiteFoundry {app} app.")
+                };
+                let text = format!(
+                    "Office document ({} bytes).\n\n{action}",
                     source.bytes.len()
-                ))
+                );
+                Body::Office { app, text }
             }
             FileKind::Binary => Body::Message("Binary file: nothing to preview.".into()),
             _ => match TextView::new(source, !self.tokens.is_light) {
@@ -341,8 +363,30 @@ impl App {
         let bg = self.preview_bg();
         let (caps, dpi) = (self.caps, self.dpi);
         if let Some(Body::Visual(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.body) {
-            v.prepare(area, caps, bg, dpi, &self.password);
+            let renderer =
+                (self.renderer).get_or_insert_with(|| Renderer::new(self.password.clone()));
+            v.prepare(area, caps, bg, dpi, renderer);
         }
+    }
+
+    /// Collects background renders; true when the page on screen arrived.
+    pub fn poll_renders(&mut self) -> bool {
+        self.renderer.as_mut().is_some_and(Renderer::poll)
+    }
+
+    /// The page on screen is still being rendered.
+    pub fn rendering(&self) -> bool {
+        self.renderer.as_ref().is_some_and(Renderer::waiting)
+    }
+
+    /// After the Office app exits: reports a failure and re-reads the file.
+    pub fn handed_off(&mut self, app: &str, status: std::io::Result<std::process::ExitStatus>) {
+        self.reload(self.active, true);
+        self.status = match status {
+            Ok(status) if status.success() => String::new(),
+            Ok(status) => format!("{app} exited with {status}"),
+            Err(err) => format!("cannot run {app}: {err}"),
+        };
     }
 
     pub fn handle_event(&mut self, event: Event) {
@@ -362,7 +406,14 @@ impl App {
             key.modifiers.contains(KeyModifiers::CONTROL),
             key.modifiers.contains(KeyModifiers::ALT),
         );
-        if let Some(Body::Text(view)) = self.tabs.get_mut(self.active).map(|t| &mut t.body)
+        let body = self.tabs.get_mut(self.active).map(|t| &mut t.body);
+        if let Some(Body::Visual(v)) = &body
+            && (v.jump.is_some() || v.toc.is_some())
+            && !self.tree_focus
+        {
+            return self.content_key(key);
+        }
+        if let Some(view) = body.and_then(Body::text_view)
             && view.search.typing
             && !self.tree_focus
         {
@@ -500,6 +551,10 @@ impl App {
                 self.on_html(outcome, path.as_deref());
             }
             Body::Visual(v) => {
+                let dark = !self.tokens.is_light;
+                if v.source.kind == FileKind::Pdf && v.pdf_key(key, height, &self.password, dark) {
+                    return;
+                }
                 let outcome = v.state.handle_key(key);
                 if text_mode {
                     v.state.protocol = TerminalImageProtocol::Halfblock;
@@ -507,7 +562,23 @@ impl App {
                 self.on_image(outcome, path.as_deref());
             }
             Body::Text(view) => view.key(key, height),
-            Body::Message(_) => {}
+            Body::Office { app, .. } if matches!(key.code, KeyCode::Char('e') | KeyCode::Enter) => {
+                let app = *app;
+                self.office_handoff(app, path);
+            }
+            Body::Office { .. } | Body::Message(_) => {}
+        }
+    }
+
+    /// Queues the Office app for the file, or says how to install it.
+    fn office_handoff(&mut self, app: &'static str, path: Option<PathBuf>) {
+        let Some(path) = path else {
+            self.status = format!("stdin has no file to open in {app}");
+            return;
+        };
+        match office::find_app(app) {
+            Some(bin) => self.handoff = Some((app, bin, path)),
+            None => self.status = format!("{app} is not installed: npm i -g @bitefoundry/{app}"),
         }
     }
 
@@ -612,13 +683,19 @@ impl App {
                 };
                 self.on_image(outcome, path.as_deref());
             }
-            Body::Text(view) => {
-                view.top = view
-                    .top
-                    .saturating_add_signed(scroll)
-                    .min(view.lines.len().saturating_sub(1))
-            }
-            Body::Message(_) => {}
+            Body::Text(view) => view.scroll(scroll),
+            Body::Office { .. } | Body::Message(_) => {}
+        }
+    }
+}
+
+impl Body {
+    /// The scrollable text of a text tab or of a PDF shown as text.
+    pub fn text_view(&mut self) -> Option<&mut TextView> {
+        match self {
+            Body::Text(view) => Some(view),
+            Body::Visual(v) => v.text.as_mut().map(|(view, _)| &mut **view),
+            _ => None,
         }
     }
 }
@@ -651,30 +728,43 @@ fn carry_position(old: &Body, new: &mut Body) {
 }
 
 impl Visual {
-    /// Renders the current page and fits it to `area` when page, zoom, protocol or size changed.
+    /// Fits the current page to `area` once the worker has rendered it. PDF pages render at
+    /// `dpi` scaled by the zoom.
     fn prepare(
         &mut self,
         area: Rect,
         caps: TerminalGraphicsCaps,
         bg: (u8, u8, u8),
         dpi: f32,
-        password: &str,
+        renderer: &mut Renderer,
     ) {
+        if self.text.is_some() {
+            return;
+        }
         let page = self.state.index;
-        if self.png.as_ref().is_none_or(|(p, _)| *p != page) {
+        let dpi = match self.source.kind {
+            FileKind::Pdf => dpi * f32::from(self.state.zoom_pct) / 100.0,
+            _ => dpi,
+        };
+        let wanted = (self.id, page, dpi.to_bits());
+        if self.png.as_ref().is_none_or(|(k, _)| *k != wanted) {
+            let png = match renderer.page(&self.source, wanted, self.state.count) {
+                None => return self.state.set_loading(true),
+                Some(Ok(r)) => {
+                    encode_png_rgba_fast(&r.rgba, r.width, r.height).map_err(|e| format!("{e:#}"))
+                }
+                Some(Err(err)) => Err(err),
+            };
+            self.state.set_loading(false);
             self.rendered = None;
-            let png = self
-                .source
-                .render(page, dpi, password)
-                .and_then(|r| encode_png_rgba_fast(&r.rgba, r.width, r.height));
             match png {
                 Ok(png) => {
-                    self.png = Some((page, png));
+                    self.png = Some((wanted, png));
                     self.state.set_error(None);
                 }
                 Err(err) => {
                     self.png = None;
-                    self.state.set_error(Some(format!("{err:#}")));
+                    self.state.set_error(Some(err));
                     return;
                 }
             }
@@ -704,6 +794,92 @@ impl Visual {
             }
         }
     }
+
+    /// PDF keys: `F6` pixels/text, `g` page jump, `O` outline, and the text view while shown.
+    fn pdf_key(&mut self, key: KeyEvent, height: usize, password: &str, dark: bool) -> bool {
+        if let Some(digits) = &mut self.jump {
+            match key.code {
+                KeyCode::Char(c @ '0'..='9') => digits.push(c),
+                KeyCode::Backspace => {
+                    digits.pop();
+                }
+                KeyCode::Enter => {
+                    if let Ok(page) = digits.parse::<usize>() {
+                        self.go(page.saturating_sub(1));
+                    }
+                    self.jump = None;
+                }
+                KeyCode::Esc => self.jump = None,
+                _ => {}
+            }
+            return true;
+        }
+        if let Some(selected) = &mut self.toc {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *selected = (*selected + 1).min(self.outline.len().saturating_sub(1))
+                }
+                KeyCode::Enter => {
+                    if let Some(page) = self.outline.get(*selected).and_then(|i| i.page) {
+                        self.go(page - 1);
+                    }
+                    self.toc = None;
+                }
+                KeyCode::Esc | KeyCode::Char('O') => self.toc = None,
+                _ => {}
+            }
+            return true;
+        }
+        match key.code {
+            KeyCode::F(6) if self.text.take().is_none() => match pdf_text(&self.source, password) {
+                Ok((text, starts)) => {
+                    let source = Source::new(None, text.into_bytes(), Some(FileKind::Text));
+                    if let Ok(mut view) = TextView::new(source, dark) {
+                        view.top = starts.get(self.state.index).copied().unwrap_or(0);
+                        self.text = Some((Box::new(view), starts));
+                    }
+                }
+                Err(err) => self.state.set_error(Some(format!("{err:#}"))),
+            },
+            KeyCode::F(6) => {}
+            KeyCode::Char('g') => self.jump = Some(String::new()),
+            KeyCode::Char('O') if !self.outline.is_empty() => self.toc = Some(0),
+            _ => match &mut self.text {
+                Some((view, _)) => view.key(key, height),
+                None => return false,
+            },
+        }
+        true
+    }
+
+    pub fn is_pdf(&self) -> bool {
+        self.source.kind == FileKind::Pdf
+    }
+
+    /// Shows the 0-based `page` (clamped), in the text view too.
+    fn go(&mut self, page: usize) {
+        let (count, title) = (self.state.count, self.state.title.clone());
+        self.state
+            .set_current(page.min(count.saturating_sub(1)), count, title);
+        if let Some((view, starts)) = &mut self.text {
+            view.top = starts.get(self.state.index).copied().unwrap_or(view.top);
+        }
+    }
+}
+
+/// The text of every page under a `── page N ──` header, and the line each page starts on.
+fn pdf_text(source: &Source, password: &str) -> Result<(String, Vec<usize>)> {
+    let doc = pdf::open_pdf(source.bytes.clone(), password)?;
+    let (mut text, mut starts, mut lines) = (String::new(), Vec::new(), 0);
+    for index in 0..doc.pages().len() {
+        let page = sanitize_terminal_text(&pdf::extract_text(&doc, index)?).into_owned();
+        let block = format!("── page {} ──\n{}\n\n", index + 1, page.trim_end());
+        starts.push(lines);
+        lines += block.matches('\n').count();
+        text += &block;
+    }
+    Ok((text, starts))
 }
 
 impl TextView {
@@ -802,6 +978,10 @@ impl TextView {
             }
             _ => {}
         }
+    }
+
+    fn scroll(&mut self, rows: isize) {
+        self.top = (self.top.saturating_add_signed(rows)).min(self.lines.len().saturating_sub(1));
     }
 
     fn jump(&mut self, step: isize) {

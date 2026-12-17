@@ -12,7 +12,7 @@ name = "preview"
 path = "src/main.rs"
 
 [features]
-default = ["tui"]
+default = ["tui", "mcp"]
 tui = [
     "dep:bitefoundry-theme",
     "dep:bitefoundry-tui-chrome",
@@ -21,9 +21,12 @@ tui = [
     "dep:unicode-width",
     "bitefoundry-runtime/desktop",
 ]
+mcp = ["dep:base64", "dep:bitefoundry-mcp", "dep:tokio", "bitefoundry-runtime/cli"]
 
 [dependencies]
 anyhow.workspace = true
+base64 = { version = "0.22", optional = true }
+bitefoundry-mcp = { workspace = true, optional = true }
 bitefoundry-media.workspace = true
 bitefoundry-runtime.workspace = true
 bitefoundry-theme = { workspace = true, optional = true }
@@ -34,4 +37,5 @@ crossterm = "0.29"
 preview-core.workspace = true
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"], optional = true }
 serde_json.workspace = true
+tokio = { version = "1", features = ["rt", "io-std", "sync"], optional = true }
 unicode-width = { version = "0.2", optional = true }

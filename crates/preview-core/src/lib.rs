@@ -118,6 +118,9 @@ impl FromStr for FileKind {
 pub struct OutlineItem {
     pub level: u8,
     pub title: String,
+    /// 1-based target page of a PDF bookmark, when its destination resolves to one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<usize>,
 }
 
 /// Summary returned by `preview info`.
@@ -138,6 +141,12 @@ pub struct FileInfo {
     pub locked: bool,
     /// PDF cannot be opened without a password.
     pub password_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outline: Vec<OutlineItem>,
 }
@@ -211,6 +220,9 @@ impl Source {
             height: None,
             locked: false,
             password_required: false,
+            title: None,
+            author: None,
+            subject: None,
             outline: Vec::new(),
         };
         match self.kind {
@@ -220,6 +232,8 @@ impl Source {
                 (info.width, info.height) = (pdf.width, pdf.height);
                 info.locked = pdf.locked;
                 info.password_required = pdf.password_required;
+                (info.title, info.author, info.subject) = (pdf.title, pdf.author, pdf.subject);
+                info.outline = pdf.outline;
             }
             FileKind::Image => {
                 let (w, h) = image_svg::raster_dimensions(&self.bytes)?;

@@ -32,6 +32,12 @@ pub enum Command {
     Text(TextArgs),
     /// Rasterize a PDF page, SVG or image to PNG
     Render(RenderArgs),
+    /// Serve read-only document tools to AI agents over MCP stdio
+    Mcp {
+        /// Directory the tools may read (default: the current directory)
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+    },
 }
 
 /// Input options shared by every command.
@@ -185,7 +191,7 @@ pub struct PageRange {
     pub last: usize,
 }
 
-fn parse_pages(s: &str) -> Result<PageRange, String> {
+pub(crate) fn parse_pages(s: &str) -> Result<PageRange, String> {
     let page = |p: &str| match p.trim().parse::<usize>() {
         Ok(n) if n >= 1 => Ok(n - 1),
         _ => Err(format!("'{p}' is not a page number (pages start at 1)")),

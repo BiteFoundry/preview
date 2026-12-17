@@ -191,6 +191,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitefoundry-mcp"
+version = "0.15.2"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.2#cec0ba186da79e2f7c3aafbb0e35169788a4c948"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "bitefoundry-media"
 version = "0.15.2"
 source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.2#cec0ba186da79e2f7c3aafbb0e35169788a4c948"
@@ -207,8 +218,12 @@ name = "bitefoundry-runtime"
 version = "0.15.2"
 source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.2#cec0ba186da79e2f7c3aafbb0e35169788a4c948"
 dependencies = [
+ "anyhow",
  "open",
+ "serde",
+ "serde_json",
  "tempfile",
+ "tokio",
  "url",
 ]
 
@@ -335,6 +350,12 @@ name = "byteorder-lite"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
+
+[[package]]
+name = "bytes"
+version = "1.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "castaway"
@@ -1773,6 +1794,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
+name = "pin-project-lite"
+version = "0.2.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
 name = "plist"
 version = "1.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1848,6 +1875,8 @@ name = "preview-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "bitefoundry-mcp",
  "bitefoundry-media",
  "bitefoundry-runtime",
  "bitefoundry-theme",
@@ -1858,6 +1887,7 @@ dependencies = [
  "preview-core",
  "ratatui",
  "serde_json",
+ "tokio",
  "unicode-width",
 ]
 
@@ -1873,6 +1903,7 @@ dependencies = [
  "fontdb",
  "hayro",
  "hayro-cmap",
+ "hayro-font",
  "image",
  "libc",
  "resvg",
@@ -2400,6 +2431,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
+name = "socket2"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2713,6 +2754,33 @@ name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
+name = "tokio"
+version = "1.54.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+dependencies = [
+ "bytes",
+ "libc",
+ "mio",
+ "pin-project-lite",
+ "signal-hook-registry",
+ "socket2",
+ "tokio-macros",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tokio-macros"
+version = "2.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "toml"

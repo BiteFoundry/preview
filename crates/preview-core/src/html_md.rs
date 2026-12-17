@@ -61,7 +61,11 @@ fn collect_headings(doc: &DomDocument, id: DomNodeId, items: &mut Vec<OutlineIte
             .collect::<Vec<_>>()
             .join(" ");
         if !title.is_empty() {
-            items.push(OutlineItem { level, title });
+            items.push(OutlineItem {
+                level,
+                title,
+                page: None,
+            });
         }
         return;
     }
