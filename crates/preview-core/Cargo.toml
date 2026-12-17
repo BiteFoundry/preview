@@ -1,0 +1,16 @@
+[package]
+name = "preview-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust, UI-agnostic file preview engine (PDF via hayro, HTML/Markdown/SVG via bitefoundry-html, raster images) for BiteFoundry preview and StackBite."
+
+[dependencies]
+anyhow.workspace = true
+bitefoundry-html.workspace = true
+hayro.workspace = true
+hayro-cmap.workspace = true
+image.workspace = true
+serde.workspace = true
