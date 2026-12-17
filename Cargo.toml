@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -18,7 +18,7 @@ bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", 
 bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.2", default-features = false }
 bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.2" }
 bitefoundry-tui-preview = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.2", default-features = false }
-preview-core = { path = "crates/preview-core" }
+preview-core = { path = "crates/preview-core", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

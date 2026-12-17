@@ -22,9 +22,9 @@ const TEXT_WIDTH: u16 = 100;
 
 /// Reads `path` (or stdin for `-`) within `--max-bytes` and sniffs its kind.
 pub fn load_source(path: &Path, opts: &SourceOpts) -> Result<Source> {
-    let (name, bytes) = if path.as_os_str() == "-" {
+    let (name, bytes, base_dir) = if path.as_os_str() == "-" {
         let bytes = pio::read_stdin_bounded(opts.max_bytes).context("cannot read stdin")?;
-        (opts.name.clone(), bytes)
+        (opts.name.clone(), bytes, None)
     } else {
         let bytes = pio::read_regular_bounded(path, opts.max_bytes, false)
             .with_context(|| format!("cannot read {}", path.display()))?;
@@ -32,9 +32,16 @@ pub fn load_source(path: &Path, opts: &SourceOpts) -> Result<Source> {
             .name
             .clone()
             .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()));
-        (name, bytes)
+        let base_dir = std::fs::canonicalize(path)
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        (name, bytes, base_dir)
     };
-    Ok(Source::new(name, bytes, opts.kind))
+    let mut source = Source::new(name, bytes, opts.kind);
+    if let Some(dir) = base_dir {
+        source = source.with_base_dir(dir);
+    }
+    Ok(source)
 }
 
 /// The PDF password from `--password-env`, or `""`.

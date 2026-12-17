@@ -254,6 +254,45 @@ fn oversized_raster_is_rejected_before_decoding() {
 }
 
 #[test]
+fn sixteen_bit_raster_over_decoded_budget_is_rejected() {
+    // 6144x6144 RGBA8 is 144 MiB (passes check_pixel_budget), RGBA16 is 288 MiB (> 256 MiB).
+    assert!(preview_core::image_svg::check_pixel_budget(6144, 6144).is_ok());
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&6144_u32.to_be_bytes());
+    ihdr.extend_from_slice(&6144_u32.to_be_bytes());
+    ihdr.extend_from_slice(&[16, 6, 0, 0, 0]);
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in kind.iter().chain(payload.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&(!crc).to_be_bytes());
+    }
+    push_chunk(&mut data, b"IHDR", &ihdr);
+    push_chunk(
+        &mut data,
+        b"IDAT",
+        &[
+            0x08, 0x1d, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
+        ],
+    );
+    push_chunk(&mut data, b"IEND", &[]);
+    let err = source("deep.png", data).render(0, 150.0, "").unwrap_err();
+    assert!(err.to_string().contains("pixel budget"), "{err:#}");
+}
+
+#[test]
 fn oversized_pdf_pages_are_rejected() {
     let huge = source("huge.pdf", pdf(&["x"], (10_000, 10_000), None));
     assert!(huge.render(0, 150.0, "").is_err());

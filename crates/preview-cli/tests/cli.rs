@@ -243,6 +243,66 @@ fn cat_renders_data_formats() {
     assert!(md.contains("제목") && md.contains('🖼'), "{md}");
 }
 
+#[cfg(feature = "pixel-html")]
+#[test]
+fn render_and_cat_halfblock_json_for_html_and_markdown() {
+    let out = preview(
+        &["render", "-", "--as", "html", "--dpi", "96"],
+        b"<h1>Hi</h1>",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let oob = preview(
+        &["render", "-", "--as", "html", "--dpi", "96", "--page", "99"],
+        b"<h1>Hi</h1>",
+    );
+    assert_eq!(oob.status.code(), Some(1));
+
+    let path = std::env::temp_dir().join(format!("preview-cli-html-{}.png", std::process::id()));
+    std::fs::write(&path, b"keep").unwrap();
+    let exists = preview(
+        &[
+            "render",
+            "-",
+            "--as",
+            "html",
+            "--dpi",
+            "96",
+            "--out",
+            path.to_str().unwrap(),
+        ],
+        b"<h1>Hi</h1>",
+    );
+    assert_eq!(exists.status.code(), Some(1));
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    std::fs::remove_file(&path).unwrap();
+
+    let grid_out = stdout(&preview(
+        &[
+            "cat",
+            "-",
+            "--as",
+            "markdown",
+            "--format",
+            "halfblock-json",
+            "--width",
+            "10",
+            "--height",
+            "4",
+            "--dpi",
+            "48",
+        ],
+        b"# Hello\n",
+    ));
+    let grid: Value = serde_json::from_str(&grid_out).unwrap();
+    assert!(grid["cols"].as_u64().unwrap() > 0 && grid["rows"].as_u64().unwrap() > 0);
+}
+
 fn two_pages() -> Vec<u8> {
     pdf(&["Hello World", "Second page"], (612, 792), None)
 }

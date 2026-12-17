@@ -68,12 +68,17 @@ pub fn draw(
             &t,
         ),
         Some(Body::Message(text) | Body::Office { text, .. }) => message(frame, content, text, &t),
-        Some(Body::Html(state)) => {
+        Some(Body::Html(view)) => {
             let ctx = HtmlRenderContext::new(&semantic)
                 .with_graphics_caps(caps)
                 .with_active_pixels(active);
-            app.hits.html =
-                render_html_preview_modal(frame.buffer_mut(), content, state, &ctx, pixels);
+            app.hits.html = render_html_preview_modal(
+                frame.buffer_mut(),
+                content,
+                &mut view.state,
+                &ctx,
+                pixels,
+            );
         }
         Some(Body::Visual(v)) if v.text.is_some() => {
             if let Some((view, _)) = &mut v.text {
@@ -339,10 +344,32 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
         Some(Body::Visual(v)) if v.is_pdf() => {
             "[ ] page  g go to  O outline  F6 text  +/- zoom  p protocol  o open  q quit".into()
         }
+        #[cfg(feature = "pixel-html")]
+        Some(Body::Visual(v)) if v.html_scroll().is_some() => {
+            let h = v.html_scroll().expect("checked");
+            let max = h.content_height.saturating_sub(h.logical_h);
+            let pct = if max == 0 {
+                String::new()
+            } else {
+                format!(
+                    " ({}%)",
+                    (u64::from(h.scroll_y) * 100 / u64::from(max)).min(100)
+                )
+            };
+            format!(
+                "j/k scroll{pct}  +/- zoom  F6 text  m raw  p protocol  o open  r reload  q quit"
+            )
+        }
         Some(Body::Visual(_)) => {
             "[ ] page  +/- zoom  p protocol  o open  r reload  b files  q quit".into()
         }
         Some(Body::Office { app, .. }) => format!("e open in {app}  r reload  b files  q quit"),
+        #[cfg(feature = "pixel-html")]
+        Some(Body::Html(_)) => {
+            "F6 pixels  m rich/raw  Tab links  Enter follow  o open  r reload  b files  q quit"
+                .into()
+        }
+        #[cfg(not(feature = "pixel-html"))]
         Some(Body::Html(_)) => {
             "m rich/raw  Tab links  Enter follow  o open  r reload  b files  q quit".into()
         }

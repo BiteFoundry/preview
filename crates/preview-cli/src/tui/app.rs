@@ -8,6 +8,11 @@ use bitefoundry_media::{
     DEFAULT_PREVIEW_BG_RGB, RenderedTerminalImage, TerminalGraphicsCaps, TerminalImageProtocol,
     color_to_rgb, decode_and_render_for_protocol, encode_png_rgba_fast,
 };
+#[cfg(feature = "pixel-html")]
+use bitefoundry_media::{
+    FitBox, MAX_RENDER_PX_H, MAX_RENDER_PX_W, compute_pixel_fit_for_protocol,
+    compute_sixel_safe_pixel_height,
+};
 use bitefoundry_runtime::desktop::{open_external_url, open_local_file};
 use bitefoundry_runtime::safe_text::sanitize_terminal_text;
 use bitefoundry_runtime::safe_text::{is_openable_url, sanitize_terminal_inline};
@@ -16,6 +21,8 @@ use bitefoundry_theme::{
     ThemePickerLayout, ThemePickerOutcome, ThemePickerState, ThemeTokens, discover_themes,
     midnight_dark,
 };
+#[cfg(feature = "pixel-html")]
+use bitefoundry_tui_preview::HtmlPreviewMode;
 use bitefoundry_tui_preview::{
     ContentKind, HtmlPreviewLayout, HtmlPreviewOutcome, HtmlPreviewState, ImagePreviewOutcome,
     ImagePreviewState,
@@ -27,8 +34,10 @@ use preview_core::code_data::{self, Highlighter};
 use preview_core::{FileKind, OutlineItem, Source, io as pio, office, pdf};
 use ratatui::layout::{Position, Rect};
 
-use super::worker::Renderer;
-use crate::cli::{SourceOpts, TuiArgs};
+#[cfg(feature = "pixel-html")]
+use super::worker::HtmlKey;
+use super::worker::{Key, Renderer};
+use crate::cli::{Mode, SourceOpts, TuiArgs};
 use crate::output;
 
 pub struct App {
@@ -41,6 +50,7 @@ pub struct App {
     pub quit: bool,
     pub caps: TerminalGraphicsCaps,
     pub passthrough: bool,
+    mode: Mode,
     text_mode: bool,
     pub tokens: ThemeTokens,
     theme_id: String,
@@ -73,27 +83,51 @@ pub struct Tab {
     pub path: Option<PathBuf>,
     kind: Option<FileKind>,
     stamp: Option<FileStamp>,
+    /// Optional user override from `F6`/`m` (`None` follows `prefers_pixel_html`).
+    #[cfg(feature = "pixel-html")]
+    html_pixel_override: Option<bool>,
     pub body: Body,
 }
 
 pub enum Body {
-    Html(Box<HtmlPreviewState>),
+    Html(Box<HtmlView>),
     Visual(Box<Visual>),
     Text(Box<TextView>),
     Office { app: &'static str, text: String },
     Message(String),
 }
 
-/// A PDF, SVG or raster image shown through [`ImagePreviewState`]; PDF pages are its gallery.
-pub struct Visual {
+/// Cell-based HTML/Markdown view preserving its source and id for `F6` toggling.
+pub struct HtmlView {
+    #[cfg(feature = "pixel-html")]
     id: u64,
+    #[cfg(feature = "pixel-html")]
+    source: Source,
+    pub state: HtmlPreviewState,
+}
+
+/// Vertical scroll state (in CSS pixels) for pixel-rendered HTML/Markdown tabs.
+#[cfg(feature = "pixel-html")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HtmlScroll {
+    pub scroll_y: u32,
+    pub content_height: u32,
+    pub logical_h: u32,
+}
+
+/// A PDF, SVG, raster image or pixel-rendered HTML/Markdown view shown through [`ImagePreviewState`].
+pub struct Visual {
+    pub(super) id: u64,
     source: Source,
     pub state: ImagePreviewState,
-    png: Option<(super::worker::Key, Vec<u8>)>,
+    png: Option<(Key, Vec<u8>)>,
     pub rendered: Option<(String, RenderedTerminalImage)>,
     pub outline: Vec<OutlineItem>,
     /// Extracted text shown instead of pixels (`F6`), with the first line of each page.
     pub text: Option<(Box<TextView>, Vec<usize>)>,
+    /// CSS scroll state when displaying HTML or Markdown in pixel mode.
+    #[cfg(feature = "pixel-html")]
+    pub html: Option<HtmlScroll>,
     /// Page number being typed after `g`.
     pub jump: Option<String>,
     /// Selected bookmark while the outline popover (`O`) is open.
@@ -148,6 +182,7 @@ impl App {
             quit: false,
             caps: TerminalGraphicsCaps::default(),
             passthrough: false,
+            mode: args.mode,
             text_mode: true,
             tokens: midnight_dark(),
             theme_id: "midnight-dark".into(),
@@ -164,10 +199,44 @@ impl App {
         })
     }
 
+    fn prefers_pixel_html(&self) -> bool {
+        #[cfg(feature = "pixel-html")]
+        {
+            !self.text_mode && (self.mode == Mode::Pixel || self.caps.protocol.is_pixel())
+        }
+        #[cfg(not(feature = "pixel-html"))]
+        {
+            let _ = self.mode;
+            false
+        }
+    }
+
     pub fn set_graphics(&mut self, caps: TerminalGraphicsCaps, passthrough: bool, text_mode: bool) {
         (self.caps, self.passthrough, self.text_mode) = (caps, passthrough, text_mode);
-        for tab in &mut self.tabs {
-            if let Body::Visual(v) = &mut tab.body {
+        #[cfg(feature = "pixel-html")]
+        let want_pixel = self.prefers_pixel_html();
+        for i in 0..self.tabs.len() {
+            #[cfg(feature = "pixel-html")]
+            if self.tabs[i].html_pixel_override.is_none() {
+                let current_pixel = match &self.tabs[i].body {
+                    Body::Html(_) => Some(false),
+                    Body::Visual(v) if v.html.is_some() => Some(true),
+                    _ => None,
+                };
+                if current_pixel.is_some_and(|p| p != want_pixel) {
+                    let is_file = self.tabs[i].path.is_some();
+                    let old =
+                        std::mem::replace(&mut self.tabs[i].body, Body::Message(String::new()));
+                    let (id, source) = match old {
+                        Body::Html(h) => (h.id, h.source),
+                        Body::Visual(v) => (v.id, v.source),
+                        _ => unreachable!(),
+                    };
+                    self.tabs[i].body = self.html_body(Some(id), source, is_file, want_pixel);
+                    continue;
+                }
+            }
+            if let Body::Visual(v) = &mut self.tabs[i].body {
                 v.state.protocol = caps.protocol;
             }
         }
@@ -176,12 +245,14 @@ impl App {
     pub fn open_stdin(&mut self, opts: &SourceOpts) -> Result<()> {
         let source = output::load_source(Path::new("-"), opts)?;
         let title = source.name.clone().unwrap_or_else(|| "stdin".into());
-        let body = self.body(source, false);
+        let body = self.body(source, false, None);
         self.push(Tab {
             title,
             path: None,
             kind: opts.kind,
             stamp: None,
+            #[cfg(feature = "pixel-html")]
+            html_pixel_override: None,
             body,
         });
         Ok(())
@@ -214,16 +285,105 @@ impl App {
         let bytes = pio::read_regular_bounded(&canonical, self.max_bytes, false)?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
         let title = name.clone().unwrap_or_else(|| path.display().to_string());
-        let body = self.body(Source::new(name, bytes, kind), true);
+        let mut source = Source::new(name, bytes, kind);
+        if let Some(dir) = canonical.parent() {
+            source = source.with_base_dir(dir.to_path_buf());
+        }
+        let body = self.body(source, true, None);
         self.push(Tab {
             title,
             path: Some(canonical),
             kind,
             stamp,
+            #[cfg(feature = "pixel-html")]
+            html_pixel_override: None,
             body,
         });
         self.tree_focus = false;
         Ok(())
+    }
+
+    /// Builds either the pixel or cell HTML/Markdown body, sharing one path across open,
+    /// `set_graphics`, `reload` and `F6`/`m`.
+    fn html_body(
+        &mut self,
+        reuse_id: Option<u64>,
+        source: Source,
+        is_file: bool,
+        pixel: bool,
+    ) -> Body {
+        #[cfg(feature = "pixel-html")]
+        let id = reuse_id.unwrap_or_else(|| {
+            self.next_id += 1;
+            self.next_id
+        });
+        #[cfg(not(feature = "pixel-html"))]
+        let _ = (reuse_id, pixel);
+
+        #[cfg(feature = "pixel-html")]
+        if pixel {
+            let title = source.name.clone().unwrap_or_else(|| "stdin".into());
+            let state = ImagePreviewState::new(title, 0, 1)
+                .with_protocol(self.caps.protocol)
+                .with_open_hint(is_file)
+                .with_save_hint(false);
+            return Body::Visual(Box::new(Visual {
+                id,
+                source,
+                state,
+                png: None,
+                rendered: None,
+                outline: Vec::new(),
+                text: None,
+                html: Some(HtmlScroll::default()),
+                jump: None,
+                toc: None,
+            }));
+        }
+
+        let kind = if source.kind == FileKind::Html {
+            ContentKind::Html
+        } else {
+            ContentKind::Markdown
+        };
+        let state =
+            HtmlPreviewState::from_content(source.name.clone(), kind, source.text().into_owned())
+                .with_copy_hint(false)
+                .with_browser_hint(is_file);
+        Body::Html(Box::new(HtmlView {
+            #[cfg(feature = "pixel-html")]
+            id,
+            #[cfg(feature = "pixel-html")]
+            source,
+            state,
+        }))
+    }
+
+    #[cfg(feature = "pixel-html")]
+    fn toggle_html_mode(&mut self, to_raw: bool) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let is_file = tab.path.is_some();
+        let old = std::mem::replace(
+            &mut self.tabs[self.active].body,
+            Body::Message(String::new()),
+        );
+        let (id, source, target_pixel) = match old {
+            Body::Html(h) => (h.id, h.source, !to_raw),
+            Body::Visual(v) if v.html.is_some() => (v.id, v.source, false),
+            other => {
+                self.tabs[self.active].body = other;
+                return;
+            }
+        };
+        let mut body = self.html_body(Some(id), source, is_file, target_pixel);
+        if to_raw && let Body::Html(h) = &mut body {
+            h.state.set_mode(HtmlPreviewMode::Raw);
+        }
+        let tab = &mut self.tabs[self.active];
+        tab.html_pixel_override = Some(target_pixel);
+        tab.body = body;
     }
 
     fn push(&mut self, tab: Tab) {
@@ -231,23 +391,12 @@ impl App {
         self.active = self.tabs.len() - 1;
     }
 
-    fn body(&mut self, source: Source, is_file: bool) -> Body {
+    fn body(&mut self, source: Source, is_file: bool, html_pixel: Option<bool>) -> Body {
         let title = source.name.clone().unwrap_or_else(|| "stdin".into());
         match source.kind {
             FileKind::Html | FileKind::Markdown => {
-                let kind = if source.kind == FileKind::Html {
-                    ContentKind::Html
-                } else {
-                    ContentKind::Markdown
-                };
-                let state = HtmlPreviewState::from_content(
-                    source.name.clone(),
-                    kind,
-                    source.text().into_owned(),
-                )
-                .with_copy_hint(false)
-                .with_browser_hint(is_file);
-                Body::Html(Box::new(state))
+                let pixel = html_pixel.unwrap_or_else(|| self.prefers_pixel_html());
+                self.html_body(None, source, is_file, pixel)
             }
             FileKind::Pdf | FileKind::Svg | FileKind::Image => {
                 let info = (source.kind == FileKind::Pdf)
@@ -272,6 +421,8 @@ impl App {
                     rendered: None,
                     outline,
                     text: None,
+                    #[cfg(feature = "pixel-html")]
+                    html: None,
                     jump: None,
                     toc: None,
                 }))
@@ -327,8 +478,17 @@ impl App {
         if FileStamp::capture(&path) != before {
             return false;
         }
+        #[cfg(feature = "pixel-html")]
+        let html_override = tab.html_pixel_override;
+        #[cfg(not(feature = "pixel-html"))]
+        let html_override = None;
+        let tab_kind = tab.kind;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-        let mut body = self.body(Source::new(name, bytes, tab.kind), true);
+        let mut source = Source::new(name, bytes, tab_kind);
+        if let Some(dir) = path.parent() {
+            source = source.with_base_dir(dir.to_path_buf());
+        }
+        let mut body = self.body(source, true, html_override);
         let tab = &mut self.tabs[index];
         carry_position(&tab.body, &mut body);
         (tab.body, tab.stamp) = (body, before);
@@ -361,11 +521,11 @@ impl App {
 
     pub fn prepare_visual(&mut self, area: Rect) {
         let bg = self.preview_bg();
-        let (caps, dpi) = (self.caps, self.dpi);
+        let (caps, dpi, dark) = (self.caps, self.dpi, !self.tokens.is_light);
         if let Some(Body::Visual(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.body) {
             let renderer =
                 (self.renderer).get_or_insert_with(|| Renderer::new(self.password.clone()));
-            v.prepare(area, caps, bg, dpi, renderer);
+            v.prepare(area, caps, bg, dpi, dark, renderer);
         }
     }
 
@@ -546,12 +706,31 @@ impl App {
         };
         let path = tab.path.clone();
         match &mut tab.body {
-            Body::Html(state) => {
-                let outcome = state.handle_key(key);
+            #[cfg(feature = "pixel-html")]
+            Body::Html(_) if key.code == KeyCode::F(6) => self.toggle_html_mode(false),
+            Body::Html(view) => {
+                let outcome = view.state.handle_key(key);
                 self.on_html(outcome, path.as_deref());
+            }
+            #[cfg(feature = "pixel-html")]
+            Body::Visual(v) if v.html.is_some() && key.code == KeyCode::F(6) => {
+                self.toggle_html_mode(false);
+            }
+            #[cfg(feature = "pixel-html")]
+            Body::Visual(v)
+                if v.html.is_some()
+                    && key.code == KeyCode::Char('m')
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.toggle_html_mode(true);
             }
             Body::Visual(v) => {
                 let dark = !self.tokens.is_light;
+                #[cfg(feature = "pixel-html")]
+                if v.html.is_some() && v.html_scroll_key(key) {
+                    return;
+                }
                 if v.source.kind == FileKind::Pdf && v.pdf_key(key, height, &self.password, dark) {
                     return;
                 }
@@ -661,18 +840,23 @@ impl App {
             return;
         }
         self.tree_focus = false;
+        let text_mode = self.text_mode;
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
         let path = tab.path.clone();
         match &mut tab.body {
-            Body::Html(state) => {
+            Body::Html(view) => {
                 let outcome = if scroll == 0 {
-                    state.handle_mouse_click(pos.x, pos.y, &self.hits.html)
+                    view.state.handle_mouse_click(pos.x, pos.y, &self.hits.html)
                 } else {
-                    state.handle_scroll(scroll as i32)
+                    view.state.handle_scroll(scroll as i32)
                 };
                 self.on_html(outcome, path.as_deref());
+            }
+            #[cfg(feature = "pixel-html")]
+            Body::Visual(v) if scroll != 0 && v.html.is_some() => {
+                v.scroll_html((scroll as i32) * 40);
             }
             Body::Visual(v) => {
                 let outcome = if scroll == 0 {
@@ -681,6 +865,9 @@ impl App {
                 } else {
                     v.state.handle_scroll(scroll as i32)
                 };
+                if text_mode {
+                    v.state.protocol = TerminalImageProtocol::Halfblock;
+                }
                 self.on_image(outcome, path.as_deref());
             }
             Body::Text(view) => view.scroll(scroll),
@@ -707,6 +894,10 @@ fn carry_position(old: &Body, new: &mut Body) {
             n.top = o.top.min(n.lines.len().saturating_sub(1));
             (n.left, n.wrap) = (o.left, o.wrap);
         }
+        (Body::Html(o), Body::Html(n)) => {
+            n.state.set_mode(o.state.mode());
+            n.state.set_scroll_y(o.state.scroll_y());
+        }
         (Body::Visual(o), Body::Visual(n)) => {
             let (count, title) = (n.state.count, n.state.title.clone());
             n.state
@@ -722,6 +913,10 @@ fn carry_position(old: &Body, new: &mut Body) {
                 o.state.pan_y,
                 o.state.protocol,
             );
+            #[cfg(feature = "pixel-html")]
+            if let (Some(oh), Some(nh)) = (o.html, &mut n.html) {
+                nh.scroll_y = oh.scroll_y;
+            }
         }
         _ => {}
     }
@@ -729,29 +924,38 @@ fn carry_position(old: &Body, new: &mut Body) {
 
 impl Visual {
     /// Fits the current page to `area` once the worker has rendered it. PDF pages render at
-    /// `dpi` scaled by the zoom.
+    /// `dpi` scaled by the zoom; HTML/Markdown renders directly to the effective viewport pixels.
     fn prepare(
         &mut self,
         area: Rect,
         caps: TerminalGraphicsCaps,
         bg: (u8, u8, u8),
         dpi: f32,
+        dark: bool,
         renderer: &mut Renderer,
     ) {
         if self.text.is_some() {
             return;
         }
+        #[cfg(feature = "pixel-html")]
+        if self.html.is_some() {
+            return self.prepare_html(area, caps, bg, dark, renderer);
+        }
+        #[cfg(not(feature = "pixel-html"))]
+        let _ = dark;
+
         let page = self.state.index;
         let dpi = match self.source.kind {
             FileKind::Pdf => dpi * f32::from(self.state.zoom_pct) / 100.0,
             _ => dpi,
         };
-        let wanted = (self.id, page, dpi.to_bits());
+        let wanted = Key::page(self.id, page, dpi);
         if self.png.as_ref().is_none_or(|(k, _)| *k != wanted) {
             let png = match renderer.page(&self.source, wanted, self.state.count) {
                 None => return self.state.set_loading(true),
-                Some(Ok(r)) => {
-                    encode_png_rgba_fast(&r.rgba, r.width, r.height).map_err(|e| format!("{e:#}"))
+                Some(Ok(out)) => {
+                    encode_png_rgba_fast(&out.page.rgba, out.page.width, out.page.height)
+                        .map_err(|e| format!("{e:#}"))
                 }
                 Some(Err(err)) => Err(err),
             };
@@ -793,6 +997,147 @@ impl Visual {
                 self.state.set_error(Some(format!("{err:#}")));
             }
         }
+    }
+
+    #[cfg(feature = "pixel-html")]
+    fn prepare_html(
+        &mut self,
+        area: Rect,
+        caps: TerminalGraphicsCaps,
+        bg: (u8, u8, u8),
+        dark: bool,
+        renderer: &mut Renderer,
+    ) {
+        let protocol = self.state.protocol;
+        let Some((cols, rows, phys_w, phys_h)) = html_viewport(area, caps, protocol) else {
+            self.rendered = None;
+            self.state.set_loading(false);
+            return;
+        };
+        let scale = f32::from(self.state.zoom_pct) / 100.0;
+        let logical_h = (phys_h as f32 / scale).floor().max(1.0) as u32;
+        let scroll_y = {
+            let html = self.html.as_mut().expect("html visual");
+            html.logical_h = logical_h;
+            html.scroll_y
+        };
+        let hk = HtmlKey {
+            doc: self.id,
+            width: phys_w,
+            height: phys_h,
+            zoom_pct: self.state.zoom_pct,
+            scroll_y,
+            dark,
+            bg: [bg.0, bg.1, bg.2],
+        };
+        let wanted = Key::Html(hk);
+        if self.png.as_ref().is_none_or(|(k, _)| *k != wanted) {
+            let keep_previous = matches!(&self.png, Some((Key::Html(prev), _)) if prev.same_frame_except_scroll(hk))
+                && self
+                    .rendered
+                    .as_ref()
+                    .is_some_and(|(_, r)| r.protocol == protocol);
+            if !keep_previous {
+                self.rendered = None;
+            }
+            let result = match renderer.page(&self.source, wanted, 1) {
+                None => return self.state.set_loading(true),
+                Some(Ok(out)) => {
+                    let applied = if let Some(m) = out.html {
+                        let html = self.html.as_mut().expect("html visual");
+                        html.content_height = m.content_height;
+                        html.scroll_y = m.applied_scroll_y;
+                        m.applied_scroll_y
+                    } else {
+                        hk.scroll_y
+                    };
+                    encode_png_rgba_fast(&out.page.rgba, out.page.width, out.page.height)
+                        .map(|png| (applied, png))
+                        .map_err(|e| format!("{e:#}"))
+                }
+                Some(Err(err)) => Err(err),
+            };
+            self.state.set_loading(false);
+            self.rendered = None;
+            match result {
+                Ok((applied, png)) => {
+                    let stored = Key::Html(HtmlKey {
+                        scroll_y: applied,
+                        ..hk
+                    });
+                    self.png = Some((stored, png));
+                    self.state.set_error(None);
+                }
+                Err(err) => {
+                    self.png = None;
+                    self.state.set_error(Some(err));
+                    return;
+                }
+            }
+        }
+        let Some((Key::Html(stored), png)) = &self.png else {
+            return;
+        };
+        let caps = TerminalGraphicsCaps { protocol, ..caps };
+        let key = format!(
+            "preview-html:{}:{}:{}:{}x{}:{}x{}:{}:{}:{:?}",
+            self.id,
+            stored.scroll_y,
+            self.state.zoom_pct,
+            phys_w,
+            phys_h,
+            cols,
+            rows,
+            dark,
+            protocol.label(),
+            bg
+        );
+        if self.rendered.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        match decode_and_render_for_protocol(png, FitBox::fixed(cols, rows), bg, caps) {
+            Ok(rendered) => self.rendered = Some((key, rendered)),
+            Err(err) => {
+                self.rendered = None;
+                self.state.set_error(Some(format!("{err:#}")));
+            }
+        }
+    }
+
+    #[cfg(feature = "pixel-html")]
+    fn html_scroll_key(&mut self, key: KeyEvent) -> bool {
+        let Some(html) = &mut self.html else {
+            return false;
+        };
+        let page_step = (html.logical_h.saturating_mul(9) / 10).max(40);
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => self.scroll_html(80),
+            KeyCode::Up | KeyCode::Char('k') => self.scroll_html(-80),
+            KeyCode::PageDown | KeyCode::Char(' ') => self.scroll_html(page_step as i32),
+            KeyCode::PageUp => self.scroll_html(-(page_step as i32)),
+            KeyCode::Home | KeyCode::Char('g') => html.scroll_y = 0,
+            KeyCode::End | KeyCode::Char('G') => {
+                html.scroll_y = html.content_height.saturating_sub(html.logical_h);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    #[cfg(feature = "pixel-html")]
+    fn scroll_html(&mut self, delta: i32) {
+        let Some(html) = &mut self.html else { return };
+        let max_scroll = html.content_height.saturating_sub(html.logical_h);
+        if delta >= 0 {
+            html.scroll_y = html.scroll_y.saturating_add(delta as u32).min(max_scroll);
+        } else {
+            html.scroll_y = html.scroll_y.saturating_sub(delta.unsigned_abs());
+        }
+    }
+
+    #[cfg(feature = "pixel-html")]
+    pub fn html_scroll(&self) -> Option<HtmlScroll> {
+        self.html
     }
 
     /// PDF keys: `F6` pixels/text, `g` page jump, `O` outline, and the text view while shown.
@@ -865,6 +1210,71 @@ impl Visual {
         if let Some((view, starts)) = &mut self.text {
             view.top = starts.get(self.state.index).copied().unwrap_or(view.top);
         }
+    }
+}
+
+/// Computes the effective `(cols, rows, phys_w, phys_h)` matching `render_image_preview_modal`'s
+/// inner image area, the Sixel safety row when `cell_px_exact` is false, and protocol ceilings.
+#[cfg(feature = "pixel-html")]
+pub(super) fn html_viewport(
+    area: Rect,
+    caps: TerminalGraphicsCaps,
+    protocol: TerminalImageProtocol,
+) -> Option<(u16, u16, u32, u32)> {
+    let rect = ImagePreviewState::modal_rect(area);
+    if rect.width < 4 || rect.height < 3 {
+        return None;
+    }
+    let cols = rect.width.saturating_sub(2);
+    let img_h = rect.height.saturating_sub(3);
+    if cols == 0 || img_h == 0 {
+        return None;
+    }
+    let rows = if protocol == TerminalImageProtocol::Sixel && !caps.cell_px_exact {
+        img_h.saturating_sub(1).max(1)
+    } else {
+        img_h
+    };
+    let min_rows = if protocol == TerminalImageProtocol::Sixel {
+        1
+    } else {
+        2
+    };
+    if cols < 4 || rows < min_rows {
+        return None;
+    }
+    let cell_w = u32::from(caps.cell_px.0.max(1));
+    let cell_h = u32::from(caps.cell_px.1.max(1));
+    let raw_w = u32::from(cols) * cell_w;
+    let raw_h = u32::from(rows) * cell_h;
+    if protocol.is_pixel() {
+        let base_h = if protocol == TerminalImageProtocol::Sixel {
+            let safe_h = compute_sixel_safe_pixel_height(rows, caps.cell_px.1.max(1));
+            if safe_h < 6 {
+                return None;
+            }
+            safe_h.min(raw_h)
+        } else {
+            raw_h
+        };
+        let (phys_w, phys_h, occ_cols, occ_rows) = compute_pixel_fit_for_protocol(
+            raw_w,
+            base_h,
+            FitBox::fixed(cols, rows),
+            caps.cell_px,
+            protocol,
+        );
+        if occ_cols > cols || occ_rows > rows {
+            return None;
+        }
+        Some((cols, rows, phys_w, phys_h))
+    } else {
+        Some((
+            cols,
+            rows,
+            raw_w.min(MAX_RENDER_PX_W),
+            raw_h.min(MAX_RENDER_PX_H),
+        ))
     }
 }
 

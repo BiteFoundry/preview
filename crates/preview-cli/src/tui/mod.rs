@@ -441,4 +441,180 @@ mod tests {
         assert!(app.show_tree && app.tree_focus);
         assert!(screen(&mut app).contains("blob.bin"));
     }
+
+    #[cfg(feature = "pixel-html")]
+    fn draw_sized(
+        app: &mut App,
+        width: u16,
+        height: u16,
+    ) -> (String, Vec<bitefoundry_tui_preview::PixelLayerPlacement>) {
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut placements = Vec::new();
+        terminal
+            .draw(|frame| view::draw(frame, app, &[], &mut placements))
+            .unwrap();
+        let mut out = String::new();
+        for (i, cell) in terminal.backend().buffer().content().iter().enumerate() {
+            if i > 0 && i % usize::from(width) == 0 {
+                out.push('\n');
+            }
+            out.push_str(cell.symbol());
+        }
+        (out, placements)
+    }
+
+    #[cfg(feature = "pixel-html")]
+    #[test]
+    fn html_tab_switches_on_set_graphics_toggles_f6_raw_reloads_and_respects_viewports() {
+        use bitefoundry_media::pixel_layer::parse_pixel_key;
+        use bitefoundry_media::{TerminalGraphicsCaps, TerminalImageProtocol as P};
+        use bitefoundry_tui_preview::HtmlPreviewMode;
+
+        let path = temp(
+            "report.html",
+            b"<body style=\"margin:0\"><div style=\"height:2400px\">hello</div></body>",
+        );
+        let mut app = app();
+        app.open_path(&path, None);
+        let other = temp("other.txt", b"x\n");
+        app.open_path(&other, None);
+        app.active = 0;
+        let orig_path = app.tabs[0].path.clone();
+
+        let kitty = TerminalGraphicsCaps {
+            protocol: P::Kitty,
+            cell_px: (10, 20),
+            cell_px_exact: true,
+        };
+        app.set_graphics(kitty, false, false);
+        assert_eq!((app.active, app.tabs[0].path.clone()), (0, orig_path));
+        let orig_id = match &app.tabs[0].body {
+            Body::Visual(v) => v.id,
+            _ => panic!("expected pixel visual body after set_graphics(Kitty)"),
+        };
+
+        let wait = |app: &mut App, w: u16, h: u16| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let (_, pl) = draw_sized(app, w, h);
+                if !app.rendering() {
+                    return pl;
+                }
+                assert!(Instant::now() < deadline, "html render timed out");
+                app.poll_renders();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let _ = wait(&mut app, 78, 24);
+        // Protocol viewport / crop checks (including Sixel 74x19 inner and narrow 16x8, 5x6, 3x2).
+        for (proto, exact, w, h) in [
+            (P::Kitty, true, 78, 24),
+            (P::ITerm2, true, 78, 24),
+            (P::Sixel, true, 78, 24),
+            (P::Sixel, false, 78, 24),
+            (P::Halfblock, true, 78, 24),
+            (P::Kitty, true, 16, 10),
+        ] {
+            app.set_graphics(
+                TerminalGraphicsCaps {
+                    protocol: proto,
+                    cell_px: (10, 20),
+                    cell_px_exact: exact,
+                },
+                false,
+                false,
+            );
+            if let Body::Visual(v) = &mut app.tabs[0].body {
+                v.state.protocol = proto;
+            }
+            if matches!(app.tabs[0].body, Body::Html(_)) {
+                press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+            }
+            let pl = wait(&mut app, w, h);
+            let Body::Visual(v) = &app.tabs[0].body else {
+                panic!("visual")
+            };
+            assert_eq!(
+                v.state.last_layout.max_pan_x, 0,
+                "{proto:?} {exact} {w}x{h}"
+            );
+            assert_eq!(
+                v.state.last_layout.max_pan_y, 0,
+                "{proto:?} {exact} {w}x{h}"
+            );
+            if proto.is_pixel() {
+                for p in &pl {
+                    assert!(parse_pixel_key(&p.cache_key).crop.is_none(), "{p:?}");
+                }
+            } else {
+                assert!(pl.is_empty());
+                if let Some((_, r)) = &v.rendered {
+                    assert!(r.cols <= w && r.lines.len() <= usize::from(h));
+                }
+            }
+        }
+
+        // Shrink to tiny 5x8 (content 5x6 -> inner 3x3 -> html_viewport None) and 3x4, then restore.
+        app.set_graphics(kitty, false, false);
+        let pl_tiny = wait(&mut app, 5, 8);
+        assert!(pl_tiny.is_empty());
+        let pl_min = wait(&mut app, 3, 4);
+        assert!(pl_min.is_empty());
+        let pl_restored = wait(&mut app, 78, 24);
+        assert!(!pl_restored.is_empty());
+
+        // Scroll, then hot reload to shorter content and verify clamp & override persistence.
+        press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
+        let _ = wait(&mut app, 78, 24);
+        std::fs::write(&path, b"<body style=\"margin:0\"><p>short</p></body>").unwrap();
+        app.next_watch_at = Instant::now();
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        let _ = wait(&mut app, 78, 24);
+        if let Body::Visual(v) = &app.tabs[0].body {
+            assert_eq!(v.html.unwrap().scroll_y, 0);
+        } else {
+            panic!("expected pixel body preserved on reload");
+        }
+
+        // Ctrl+T theme picker preview and cancel restores background and clears placements while open.
+        let orig_bg = app.preview_bg();
+        press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        let (_, pl_picker) = draw_sized(&mut app, 78, 24);
+        assert!(pl_picker.is_empty());
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        let _ = draw_sized(&mut app, 78, 24);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.preview_bg(), orig_bg);
+
+        // `m` switches directly to raw mode; `F6` switches back preserving id.
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        match &app.tabs[0].body {
+            Body::Html(h) => assert_eq!(h.state.mode(), HtmlPreviewMode::Raw),
+            _ => panic!("expected Html body"),
+        }
+        press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+        match &app.tabs[0].body {
+            Body::Visual(v) => assert!(v.id >= orig_id),
+            _ => panic!("expected Visual body"),
+        }
+
+        // `--text-ui` keeps Halfblock on mouse clicks.
+        app.set_graphics(TerminalGraphicsCaps::default(), false, true);
+        let _ = wait(&mut app, 78, 24);
+        let proto_btn = match &app.tabs[0].body {
+            Body::Visual(v) => v.state.last_layout.protocol_button,
+            _ => panic!("visual"),
+        };
+        if proto_btn.width > 0 && proto_btn.height > 0 {
+            app.handle_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: proto_btn.x,
+                row: proto_btn.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+        if let Body::Visual(v) = &app.tabs[0].body {
+            assert_eq!(v.state.protocol, P::Halfblock);
+        }
+    }
 }
