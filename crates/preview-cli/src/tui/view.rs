@@ -6,12 +6,13 @@ use bitefoundry_tui_preview::{
     ActivePixelGraphic, HtmlRenderContext, ImageRenderContext, PixelLayerPlacement,
     TerminalGraphicsCaps, render_html_preview_modal, render_image_preview_modal,
 };
+use preview_core::OutlineItem;
 use preview_core::code_data::Segment;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{App, Body, TextView};
@@ -66,13 +67,18 @@ pub fn draw(
             "No file open.\n\nCtrl+O or b: browse files   q: quit",
             &t,
         ),
-        Some(Body::Message(text)) => message(frame, content, text, &t),
+        Some(Body::Message(text) | Body::Office { text, .. }) => message(frame, content, text, &t),
         Some(Body::Html(state)) => {
             let ctx = HtmlRenderContext::new(&semantic)
                 .with_graphics_caps(caps)
                 .with_active_pixels(active);
             app.hits.html =
                 render_html_preview_modal(frame.buffer_mut(), content, state, &ctx, pixels);
+        }
+        Some(Body::Visual(v)) if v.text.is_some() => {
+            if let Some((view, _)) = &mut v.text {
+                draw_text(frame, content, view, &t);
+            }
         }
         Some(Body::Visual(v)) => {
             let caps = TerminalGraphicsCaps {
@@ -87,6 +93,10 @@ pub fn draw(
                 .with_graphics_caps(caps)
                 .with_active_pixels(active);
             render_image_preview_modal(frame.buffer_mut(), content, &mut v.state, &ctx, pixels);
+            if let Some(selected) = v.toc {
+                pixels.clear();
+                draw_outline(frame, content, &v.outline, selected, &t);
+            }
         }
         Some(Body::Text(view)) => draw_text(frame, content, view, &t),
     }
@@ -206,6 +216,44 @@ fn draw_text(frame: &mut Frame, area: Rect, view: &mut TextView, t: &ThemeTokens
     frame.render_widget(Paragraph::new(rows).style(Style::new().bg(t.bg_code)), area);
 }
 
+/// The PDF bookmark popover: indented titles with their page numbers.
+fn draw_outline(
+    frame: &mut Frame,
+    area: Rect,
+    items: &[OutlineItem],
+    selected: usize,
+    t: &ThemeTokens,
+) {
+    let width = area.width.saturating_sub(4).min(64);
+    let height = (area.height.saturating_sub(2)).min(items.len() as u16 + 2);
+    let rect = Rect::new(area.x + (area.width - width) / 2, area.y + 1, width, height);
+    let rows = usize::from(height.saturating_sub(2));
+    let inner = usize::from(width.saturating_sub(2));
+    let top = selected.saturating_sub(rows.saturating_sub(1));
+    let lines: Vec<Line> = (items.iter().enumerate().skip(top).take(rows))
+        .map(|(i, item)| {
+            let page = item.page.map_or(String::new(), |p| format!(" {p}"));
+            let indent = "  ".repeat(usize::from(item.level.saturating_sub(1)));
+            let room = inner.saturating_sub(page.width());
+            let title = truncate(&format!("{indent}{}", item.title), room);
+            let pad = " ".repeat(room.saturating_sub(title.width()));
+            let style = if i == selected {
+                Style::new().fg(t.selection_fg).bg(t.selection_bg)
+            } else {
+                Style::new().fg(t.fg_primary)
+            };
+            Line::styled(format!("{title}{pad}{page}"), style)
+        })
+        .collect();
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::bordered().title(" Outline "))
+            .style(Style::new().fg(t.fg_muted).bg(t.bg_elevated)),
+        rect,
+    );
+}
+
 fn segment_style(segment: &Segment) -> Style {
     let [r, g, b] = segment.fg;
     let mut style = Style::new().fg(Color::Rgb(r, g, b));
@@ -255,8 +303,22 @@ fn cut(text: &[(&str, Style)], skip: usize, width: usize, wrap: bool) -> Vec<Vec
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
     let tab = app.tabs.get(app.active);
-    let left = match tab.map(|tab| &tab.body) {
-        Some(Body::Text(view)) if view.search.typing => format!("/{}▏", view.search.query),
+    let body = tab.map(|tab| &tab.body);
+    let text = match body {
+        Some(Body::Text(view)) => Some(&**view),
+        Some(Body::Visual(v)) => v.text.as_ref().map(|(view, _)| &**view),
+        _ => None,
+    };
+    let left = match body {
+        _ if text.is_some_and(|view| view.search.typing) => {
+            format!("/{}▏", text.map_or("", |view| view.search.query.as_str()))
+        }
+        Some(Body::Visual(v)) if v.jump.is_some() => format!(
+            "go to page: {}▏ (1-{})  Enter go  Esc cancel",
+            v.jump.as_deref().unwrap_or(""),
+            v.state.count
+        ),
+        Some(Body::Visual(v)) if v.toc.is_some() => "↑↓ select  Enter go to page  Esc close".into(),
         _ if !app.status.is_empty() => app.status.clone(),
         _ if app.tree_focus && app.show_tree => {
             "↑↓ select  Enter open  ⌫ up  . hidden  Tab content  b hide".into()
@@ -271,9 +333,16 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
         Some(Body::Text(_)) => {
             "/ search  w wrap  p pretty JSON  b files  Ctrl+T theme  q quit".into()
         }
+        Some(Body::Visual(v)) if v.text.is_some() => {
+            "F6 pixels  g go to page  / search  w wrap  q quit".into()
+        }
+        Some(Body::Visual(v)) if v.is_pdf() => {
+            "[ ] page  g go to  O outline  F6 text  +/- zoom  p protocol  o open  q quit".into()
+        }
         Some(Body::Visual(_)) => {
             "[ ] page  +/- zoom  p protocol  o open  r reload  b files  q quit".into()
         }
+        Some(Body::Office { app, .. }) => format!("e open in {app}  r reload  b files  q quit"),
         Some(Body::Html(_)) => {
             "m rich/raw  Tab links  Enter follow  o open  r reload  b files  q quit".into()
         }

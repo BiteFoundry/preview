@@ -2,12 +2,15 @@
 
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use hayro_cmap::{CharacterCollection, CidFamily};
+use hayro_font::FallbackFontQuery;
 use image::ImageEncoder as _;
-use preview_core::{FileKind, Source, code_data, html_md, io, sniff};
+use preview_core::{FileKind, Source, code_data, html_md, io, pdf, sniff};
 use unicode_width::UnicodeWidthStr as _;
 
 const LOCKED: &str = "<< /Filter /Standard /V 1 /R 2 /O <abababababababababababababababababababababababababababababababab> /U <abababababababababababababababababababababababababababababababab> /P -4 >>";
@@ -69,6 +72,20 @@ fn pixel(page: &preview_core::RenderedPage, x: u32, y: u32) -> [u8; 4] {
 
 /// A minimal PDF with one Helvetica text line per page and a correct xref table.
 fn pdf(pages: &[&str], size: (u32, u32), encrypt: Option<&str>) -> Vec<u8> {
+    let mut objects = pdf_objects(pages, size);
+    let mut trailer = String::new();
+    if let Some(dict) = encrypt {
+        objects.push(dict.to_owned());
+        trailer = format!(
+            " /Encrypt {} 0 R /ID [<00112233445566778899aabbccddeeff><00112233445566778899aabbccddeeff>]",
+            objects.len()
+        );
+    }
+    assemble(&objects, &trailer)
+}
+
+/// Objects 1 (catalog), 2 (page tree), `3 + 2i` (page i), `4 + 2i` (its content) and the font.
+fn pdf_objects(pages: &[&str], size: (u32, u32)) -> Vec<String> {
     let n = pages.len();
     let font = 3 + 2 * n;
     let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + 2 * i)).collect();
@@ -93,14 +110,11 @@ fn pdf(pages: &[&str], size: (u32, u32), encrypt: Option<&str>) -> Vec<u8> {
         ));
     }
     objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned());
-    let mut trailer = format!("/Size {} /Root 1 0 R", objects.len() + 2);
-    if let Some(dict) = encrypt {
-        objects.push(dict.to_owned());
-        trailer += &format!(
-            " /Encrypt {} 0 R /ID [<00112233445566778899aabbccddeeff><00112233445566778899aabbccddeeff>]",
-            objects.len()
-        );
-    }
+    objects
+}
+
+/// Numbers `objects` from 1 (the first is the catalog) and writes the xref table and trailer.
+fn assemble(objects: &[String], trailer: &str) -> Vec<u8> {
     let mut out = String::from("%PDF-1.4\n");
     let mut offsets = Vec::new();
     for (i, object) in objects.iter().enumerate() {
@@ -112,8 +126,15 @@ fn pdf(pages: &[&str], size: (u32, u32), encrypt: Option<&str>) -> Vec<u8> {
     for offset in offsets {
         out += &format!("{offset:010} 00000 n \n");
     }
-    out += &format!("trailer\n<< {trailer} >>\nstartxref\n{xref}\n%%EOF\n");
+    out += &format!(
+        "trailer\n<< /Size {} /Root 1 0 R{trailer} >>\nstartxref\n{xref}\n%%EOF\n",
+        objects.len() + 1
+    );
     out.into_bytes()
+}
+
+fn stream(data: &str) -> String {
+    format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len())
 }
 
 #[test]
@@ -285,6 +306,116 @@ fn pdf_pages_text_and_budget() {
     assert_eq!((cut.text.as_str(), cut.truncated), ("Hello", true));
     let page = doc.render(1, 72.0, "").unwrap();
     assert_eq!((page.width, page.height), (612, 792));
+}
+
+#[test]
+fn pdf_metadata_decodes_pdfdocencoding_and_utf16() {
+    let mut objects = pdf_objects(&["x"], (612, 792));
+    objects.push(
+        r"<< /Title (Caf\351 \200 \222 \030) /Author <FEFFD55CAE00> /Subject (Plain) >>".to_owned(),
+    );
+    let trailer = format!(" /Info {} 0 R", objects.len());
+    let info = source("meta.pdf", assemble(&objects, &trailer))
+        .info("")
+        .unwrap();
+    assert_eq!(info.title.as_deref(), Some("Café • ™ ˘"));
+    assert_eq!(info.author.as_deref(), Some("한글"));
+    assert_eq!(info.subject.as_deref(), Some("Plain"));
+    assert_eq!(pdf::decode_text_string(b"\x9f\xa0\x1f"), "\u{FFFD}€˜");
+    assert_eq!(pdf::decode_text_string(b"\xfe\xff\xd8\x3d\xde\x00"), "😀");
+}
+
+#[test]
+fn pdf_outline_follows_dest_and_goto_and_stops_on_cycles() {
+    let mut objects = pdf_objects(&["one", "two", "three"], (612, 792));
+    objects[0] = "<< /Type /Catalog /Pages 2 0 R /Outlines 10 0 R >>".to_owned();
+    objects.extend(
+        [
+            "<< /Type /Outlines /First 11 0 R /Last 12 0 R >>",
+            "<< /Title (Intro) /Parent 10 0 R /Next 12 0 R /First 13 0 R /Dest [5 0 R /XYZ 0 792 0] >>",
+            "<< /Title <FEFFC7A5> /Parent 10 0 R /Next 11 0 R /Dest (named) >>",
+            "<< /Title (Child) /Parent 11 0 R /Next 13 0 R /A << /S /GoTo /D [7 0 R /Fit] >> >>",
+        ]
+        .map(String::from),
+    );
+    let info = source("outline.pdf", assemble(&objects, ""))
+        .info("")
+        .unwrap();
+    let items: Vec<_> = (info.outline.iter())
+        .map(|item| (item.level, item.title.as_str(), item.page))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            (1, "Intro", Some(2)),
+            (2, "Child", Some(3)),
+            (1, "장", None)
+        ]
+    );
+}
+
+#[test]
+fn non_embedded_cjk_font_resolves_installed_face_with_ttc_index() {
+    let mut db = fontdb::Database::new();
+    let mut add = |family: &str, index: u32| {
+        db.push_face_info(fontdb::FaceInfo {
+            id: fontdb::ID::dummy(),
+            source: fontdb::Source::Binary(Arc::new(vec![index as u8; 8])),
+            index,
+            families: vec![(family.to_owned(), fontdb::Language::English_UnitedStates)],
+            post_script_name: family.replace(' ', ""),
+            style: fontdb::Style::Normal,
+            weight: fontdb::Weight::NORMAL,
+            stretch: fontdb::Stretch::Normal,
+            monospaced: false,
+        })
+    };
+    let japanese = add("Noto Sans CJK JP", 0);
+    let korean = add("Noto Sans CJK KR", 1);
+    let query = |family: CidFamily, ps: &str| FallbackFontQuery {
+        post_script_name: Some(ps.to_owned()),
+        character_collection: Some(CharacterCollection {
+            family,
+            supplement: 2,
+        }),
+        ..FallbackFontQuery::default()
+    };
+    let id = pdf::fallback_face(&db, &query(CidFamily::AdobeKorea1, "HYGoThic-Medium"));
+    assert_eq!(id, Some(korean));
+    let (data, index) = pdf::face_data(&db, korean).unwrap();
+    assert_eq!((index, (*data).as_ref()), (1, &[1u8; 8][..]));
+    let by_name = query(CidFamily::AdobeKorea1, "NotoSansCJKJP");
+    assert_eq!(pdf::fallback_face(&db, &by_name), Some(japanese));
+    assert_eq!(
+        pdf::fallback_face(&db, &query(CidFamily::AdobeGB1, "SimSun")),
+        None
+    );
+}
+
+#[test]
+fn pdf_text_spaces_korean_and_english_once_per_fill_stroke() {
+    let content = "BT /F2 12 Tf 72 700 Td [<00010002> -300] TJ /F1 12 Tf (Hello) Tj \
+                   /F2 12 Tf [-300 <00030004>] TJ ET BT 2 Tr /F1 12 Tf 72 680 Td (Bold) Tj ET";
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+                /CMapName /Adobe-Identity-UCS def /CMapType 2 def \
+                1 begincodespacerange <0000> <FFFF> endcodespacerange \
+                4 beginbfchar <0001> <C548> <0002> <B155> <0003> <C138> <0004> <ACC4> endbfchar \
+                endcmap CMapName currentdict /CMap defineresource pop end end";
+    let objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 4 0 R >>".to_owned(),
+        stream(content),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        "<< /Type /Font /Subtype /Type0 /BaseFont /HYGoThic-Medium /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 9 0 R >>".to_owned(),
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /HYGoThic-Medium /CIDSystemInfo << /Registry (Adobe) /Ordering (Korea1) /Supplement 2 >> /FontDescriptor 8 0 R /DW 1000 >>".to_owned(),
+        "<< /Type /FontDescriptor /FontName /HYGoThic-Medium /Flags 4 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 >>".to_owned(),
+        stream(cmap),
+    ];
+    let doc = source("mixed.pdf", assemble(&objects, ""));
+    let text = doc.extract_text("", None, 80, usize::MAX).unwrap().text;
+    assert_eq!(text.trim(), "안녕 Hello 세계\nBold");
+    assert_eq!(doc.render(0, 72.0, "").unwrap().width, 612);
 }
 
 #[test]

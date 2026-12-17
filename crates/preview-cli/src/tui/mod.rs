@@ -2,12 +2,13 @@
 
 mod app;
 mod view;
+mod worker;
 
 use std::borrow::Cow;
 use std::io::{self, BufWriter, IsTerminal, Stdout, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bitefoundry_media::pixel_layer::{
@@ -21,9 +22,10 @@ use bitefoundry_media::{
 };
 use bitefoundry_tui_chrome::{
     SafeCursorBackend, TerminalGuard, TerminalOptions, install_panic_hook, open_resilient_terminal,
-    register_panic_cleanup,
+    register_panic_cleanup, run_with_suspended_tui,
 };
 use crossterm::event;
+use preview_core::office;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
@@ -52,7 +54,7 @@ pub fn run(args: TuiArgs) -> Result<()> {
 
     install_panic_hook();
     register_panic_cleanup(panic_cleanup);
-    let guard = TerminalGuard::enter_with_options(TerminalOptions {
+    let mut guard = TerminalGuard::enter_with_options(TerminalOptions {
         keyboard_enhancement: true,
         ..TerminalOptions::default()
     })?;
@@ -69,27 +71,40 @@ pub fn run(args: TuiArgs) -> Result<()> {
         .and_then(|mut terminal| {
             terminal.hide_cursor()?;
             terminal.clear()?;
-            event_loop(&mut terminal, &mut app)
+            event_loop(&mut terminal, &mut app, &mut guard)
         });
     let _ = kitty_cleanup(&mut io::stdout());
     drop(guard);
     result
 }
 
-fn event_loop(terminal: &mut Term, app: &mut App) -> Result<()> {
+fn event_loop(terminal: &mut Term, app: &mut App, guard: &mut TerminalGuard) -> Result<()> {
     let mut tracker = PixelLayerTracker::default();
     let mut dirty = true;
     while !app.quit {
         if dirty {
             draw(terminal, app, &mut tracker)?;
         }
-        let timeout = app.next_watch_at.saturating_duration_since(Instant::now());
+        let mut timeout = app.next_watch_at.saturating_duration_since(Instant::now());
+        if app.rendering() {
+            timeout = timeout.min(Duration::from_millis(20));
+        }
         dirty = if event::poll(timeout)? {
             app.handle_event(event::read()?);
             true
         } else {
             app.tick()
         };
+        dirty |= app.poll_renders();
+        if let Some((name, bin, file)) = app.handoff.take() {
+            let _ = kitty_cleanup(&mut io::stdout());
+            let status = run_with_suspended_tui(terminal, guard, None, || {
+                office::app_command(&bin, &file).status()
+            });
+            tracker = PixelLayerTracker::default();
+            app.handed_off(name, status);
+            dirty = true;
+        }
     }
     Ok(())
 }
@@ -178,7 +193,7 @@ fn panic_cleanup() {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use clap::Parser as _;
     use crossterm::event::{
@@ -224,6 +239,47 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         app.handle_event(Event::Key(KeyEvent::new(code, modifiers)));
+    }
+
+    /// Three 200x100 pages ("Alpha", "Beta", "Gamma") with bookmarks to pages 1 and 3.
+    fn book_pdf() -> Vec<u8> {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 10 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_owned(),
+        ];
+        for i in 0..3 {
+            objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 9 0 R >> >> /Contents {} 0 R >>", 6 + i));
+        }
+        for text in ["Alpha", "Beta", "Gamma"] {
+            let content = format!("BT /F1 18 Tf 20 50 Td ({text}) Tj ET");
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ));
+        }
+        objects.extend(
+            [
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                "<< /Type /Outlines /First 11 0 R /Last 12 0 R >>",
+                "<< /Title (Intro) /Parent 10 0 R /Next 12 0 R /Dest [3 0 R /Fit] >>",
+                "<< /Title (Later) /Parent 10 0 R /Dest [5 0 R /Fit] >>",
+            ]
+            .map(String::from),
+        );
+        let mut out = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+        }
+        let xref = out.len();
+        out += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for offset in offsets {
+            out += &format!("{offset:010} 00000 n \n");
+        }
+        let size = objects.len() + 1;
+        out += &format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+        out.into_bytes()
     }
 
     fn type_text(app: &mut App, text: &str) {
@@ -276,6 +332,70 @@ mod tests {
             panic!("text tab")
         };
         assert_eq!((view.search.hits.as_slice(), view.top), (&[0, 2][..], 2));
+    }
+
+    #[test]
+    fn pdf_tab_renders_in_background_and_jumps_by_number_outline_and_text() {
+        let path = temp("book.pdf", &book_pdf());
+        let mut app = app();
+        app.open_path(&path, None);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        screen(&mut app);
+        while !app.poll_renders() {
+            assert!(Instant::now() < deadline, "page render timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        screen(&mut app);
+        let page = |app: &App| match &app.tabs[0].body {
+            Body::Visual(v) => {
+                assert!(v.state.error.is_none(), "{:?}", v.state.error);
+                (v.state.index, v.rendered.is_some(), v.text.is_some())
+            }
+            _ => panic!("visual tab"),
+        };
+        assert_eq!(page(&app), (0, true, false));
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+        type_text(&mut app, "q2");
+        assert!(!app.quit && screen(&mut app).contains("go to page: 2"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(page(&app).0, 1);
+        press(&mut app, KeyCode::Char('O'), KeyModifiers::SHIFT);
+        let outline = screen(&mut app);
+        assert!(
+            outline.contains("Outline") && outline.contains("Later"),
+            "{outline}"
+        );
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(page(&app).0, 2);
+        press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+        let text = screen(&mut app);
+        assert!(
+            text.contains("── page 3 ──") && text.contains("Gamma"),
+            "{text}"
+        );
+        press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+        assert!(!page(&app).2);
+    }
+
+    #[test]
+    fn office_tab_hands_off_or_says_how_to_install() {
+        let path = temp("memo.docx", b"PK\x03\x04\x14\0\0\0\x08\0rest");
+        let mut app = app();
+        app.open_path(&path, None);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        match &app.handoff {
+            Some((name, bin, file)) => {
+                assert_eq!(*name, "docx");
+                assert!(bin.is_file());
+                assert_eq!(file, &std::fs::canonicalize(&path).unwrap());
+            }
+            None => assert!(
+                app.status.contains("npm i -g @bitefoundry/docx"),
+                "{}",
+                app.status
+            ),
+        }
     }
 
     #[test]
