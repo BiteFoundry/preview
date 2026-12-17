@@ -207,7 +207,7 @@ fn draw(
     terminal: &mut Term,
     app: &mut App,
     tracker: &mut PixelLayerTracker,
-    web_shown: &mut Option<Rect>,
+    web_shown: &mut Option<(u64, Rect)>,
 ) -> Result<()> {
     let size = terminal.size()?;
     if !is_safe_terminal_area(Rect::new(0, 0, size.width, size.height)) {
@@ -226,11 +226,16 @@ fn draw(
     let (desired, deferred) = plan_graphics(placements, prefix.as_deref(), size.width, size.height);
     let passthrough = app.passthrough;
     #[cfg(feature = "cdp")]
-    let web_rect = app.active_web().is_some().then_some(app.hits.content);
+    let web_slot = app
+        .active_web()
+        .is_some()
+        .then(|| (app.tabs[app.active].id, app.hits.content));
     #[cfg(not(feature = "cdp"))]
-    let web_rect = None;
-    // The page moved, resized or went away: delete its bands and repaint the cells it covered.
-    let web_left = web_shown.filter(|old| Some(*old) != web_rect);
+    let web_slot: Option<(u64, Rect)> = None;
+    // The page moved, resized, switched tabs or went away: delete its bands and repaint its cells.
+    let web_left = web_shown
+        .filter(|old| Some(*old) != web_slot)
+        .map(|(_, rect)| rect);
     let rendered = app.rendered_image();
     let sync = SyncGuard::begin()?;
     reconcile_and_emit_pixels(
@@ -285,17 +290,17 @@ fn draw(
         },
     )?;
     #[cfg(feature = "cdp")]
-    if let (Some(rect), caps) = (web_rect, app.caps)
+    if let (Some((_, rect)), caps) = (web_slot, app.caps)
         && let Some(web) = app.active_web()
     {
-        if *web_shown != web_rect {
+        if *web_shown != web_slot {
             web.invalidate();
         }
         web.prepare(rect, &caps);
         let bands = web.emit(&mut io::stdout(), caps.protocol, passthrough)?;
         PREV_WEB_KITTY_BAND_COUNT.fetch_max(bands, Ordering::Relaxed);
     }
-    *web_shown = web_rect;
+    *web_shown = web_slot;
     sync.finish()?;
     Ok(())
 }
@@ -366,17 +371,17 @@ fn kitty_cleanup(out: &mut impl Write) -> io::Result<()> {
 }
 
 fn kitty_cleanup_with(out: &mut impl Write, passthrough: bool) -> io::Result<()> {
+    delete_web_bands(
+        out,
+        PREV_WEB_KITTY_BAND_COUNT.swap(0, Ordering::Relaxed),
+        passthrough,
+    )?;
     if !passthrough {
         return flush_kitty_cleanup_if_used(out, false).map(drop);
     }
     if PREV_HTML_KITTY_COUNT.load(Ordering::Relaxed) > 0 || was_global_kitty_used() {
         delete_owned_kitty(out)?;
     }
-    delete_web_bands(
-        out,
-        PREV_WEB_KITTY_BAND_COUNT.swap(0, Ordering::Relaxed),
-        true,
-    )?;
     cleanup_kitty_graphics_with_passthrough(out, true)
 }
 
@@ -408,7 +413,11 @@ mod tests {
     }
 
     fn temp(name: &str, bytes: &[u8]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("preview-tui-{}-{name}", std::process::id()));
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("preview-tui-{}-{seq}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
@@ -1060,5 +1069,14 @@ mod tests {
             "{text:?}"
         );
         assert!(!text.contains("d=A") && !text.contains("d=a"), "{text:?}");
+
+        super::PREV_WEB_KITTY_BAND_COUNT.store(2, Ordering::Relaxed);
+        let mut direct = Vec::new();
+        super::kitty_cleanup_with(&mut direct, false).unwrap();
+        let direct = String::from_utf8(direct).unwrap();
+        assert!(
+            direct.contains("i=4300") && direct.contains("i=4301"),
+            "{direct:?}"
+        );
     }
 }
