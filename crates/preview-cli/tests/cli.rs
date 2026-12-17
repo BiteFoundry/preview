@@ -244,6 +244,21 @@ fn cat_renders_data_formats() {
 }
 
 #[test]
+fn cat_office_names_no_app_it_cannot_know() {
+    let ole2 = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\0\0\0\0";
+    let unnamed = stdout(&preview(&["cat", "-", "--as", "office"], ole2));
+    assert_eq!(
+        unnamed.trim_end(),
+        "Office document (12 bytes) of unknown format."
+    );
+    let legacy = stdout(&preview(&["cat", "-", "--name", "old.ppt"], ole2));
+    assert_eq!(
+        legacy.trim_end(),
+        "Legacy binary Office format (.doc/.xls/.ppt) is not supported"
+    );
+}
+
+#[test]
 fn render_refuses_markdown_and_html_without_cdp() {
     let out = preview(&["render", "-", "--as", "markdown"], b"# Hi\n");
     assert_eq!(out.status.code(), Some(1));

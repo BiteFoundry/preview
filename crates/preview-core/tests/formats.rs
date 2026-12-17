@@ -10,7 +10,7 @@ use flate2::write::GzEncoder;
 use hayro_cmap::{CharacterCollection, CidFamily};
 use hayro_font::FallbackFontQuery;
 use image::ImageEncoder as _;
-use preview_core::{FileKind, Source, code_data, html_md, io, pdf, sniff};
+use preview_core::{FileKind, Source, code_data, html_md, io, office, pdf, sniff};
 use unicode_width::UnicodeWidthStr as _;
 
 const LOCKED: &str = "<< /Filter /Standard /V 1 /R 2 /O <abababababababababababababababababababababababababababababababab> /U <abababababababababababababababababababababababababababababababab> /P -4 >>";
@@ -184,6 +184,24 @@ fn office_zip_needs_an_office_extension() {
     assert_eq!(source("report.docx", zip.clone()).kind, FileKind::Office);
     assert_eq!(source("sheet.xlsm", zip.clone()).kind, FileKind::Office);
     assert_eq!(source("archive.zip", zip).kind, FileKind::Binary);
+}
+
+#[test]
+fn ole2_office_names_are_office_and_legacy_names_are_marked() {
+    let ole2 = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\0\0\0\0junk\0\x01\x02".to_vec();
+    for name in ["secret.docx", "secret.XLSX", "deck.pptm"] {
+        assert_eq!(source(name, ole2.clone()).kind, FileKind::Office, "{name}");
+        assert!(!office::is_legacy_office(name), "{name}");
+    }
+    for name in ["old.doc", "old.XLS", "old.ppt"] {
+        assert_eq!(source(name, ole2.clone()).kind, FileKind::Office, "{name}");
+        assert!(office::is_legacy_office(name), "{name}");
+    }
+    assert_eq!(source("thumbs.db", ole2.clone()).kind, FileKind::Binary);
+    assert_eq!(
+        source("old.doc", b"\0\x01\x02junk".to_vec()).kind,
+        FileKind::Binary
+    );
 }
 
 #[test]

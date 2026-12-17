@@ -1,6 +1,8 @@
 //! Interactive viewer: tabs, directory browser, hot reload and terminal graphics.
 
 mod app;
+#[cfg(feature = "office")]
+mod office;
 mod view;
 #[cfg(feature = "cdp")]
 mod web;
@@ -36,7 +38,6 @@ use bitefoundry_tui_chrome::{
 };
 use bitefoundry_tui_preview::PixelLayerPlacement;
 use crossterm::event::{self, Event};
-use preview_core::office;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
@@ -189,7 +190,7 @@ fn event_loop(
         if let Some((name, bin, file)) = app.handoff.take() {
             let _ = kitty_cleanup(&mut io::stdout());
             let status = run_with_suspended_tui(terminal, guard, events.map(|(r, _)| r), || {
-                office::app_command(&bin, &file).status()
+                preview_core::office::app_command(&bin, &file).status()
             });
             (tracker, web_shown) = (PixelLayerTracker::default(), None);
             app.handed_off(name, status);
@@ -395,6 +396,9 @@ mod tests {
     use ratatui::backend::TestBackend;
     use unicode_width::UnicodeWidthStr as _;
 
+    use preview_core::office::LEGACY_OFFICE_MESSAGE;
+    use preview_core::{FileKind, Source};
+
     use super::app::{App, Body};
     use super::view;
     use crate::cli::Cli;
@@ -591,6 +595,215 @@ mod tests {
         }
     }
 
+    const OLE2: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\0\0\0\0";
+
+    #[test]
+    fn legacy_and_unnamed_office_documents_name_no_app_and_hand_off_nothing() {
+        let mut app = app();
+        let piped = Source::new(None, OLE2.to_vec(), Some(FileKind::Office));
+        for name in ["old.doc", "old.XLS", "old.ppt", ""] {
+            match name {
+                "" => app.open_piped(piped.clone(), Some(FileKind::Office)),
+                name => app.open_path(&temp(name, OLE2), None),
+            }
+            let text = screen(&mut app);
+            let expected = match name {
+                "" => "Office document (12 bytes) of unknown format.",
+                _ => LEGACY_OFFICE_MESSAGE,
+            };
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("docx") && !text.contains("e open"), "{text}");
+            press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(
+                app.handoff.is_none() && app.status.is_empty(),
+                "{}",
+                app.status
+            );
+        }
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn unreadable_docx_says_why_and_hands_off_only_a_file() {
+        let mut app = app();
+        app.open_path(&temp("locked.docx", OLE2), None);
+        let text = screen(&mut app);
+        assert!(text.contains("Cannot preview this docx file"), "{text}");
+        assert!(text.contains("e open in docx"), "{text}");
+        let piped = Source::new(Some("locked.docx".into()), OLE2.to_vec(), None);
+        app.open_piped(piped, None);
+        let text = screen(&mut app);
+        assert!(text.contains("Cannot preview this docx file"), "{text}");
+        assert!(!text.contains("e open"), "{text}");
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        assert!(
+            app.handoff.is_none() && app.status.is_empty(),
+            "{}",
+            app.status
+        );
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn docx_tab_shows_paragraphs_and_its_search_takes_every_key() {
+        use bitefoundry_docx::{DocxDocument, MarkdownDoc, MdBlock, MdInline};
+        let mut lines: Vec<String> = (1..=60).map(|i| format!("Filler paragraph {i}")).collect();
+        lines.push("The quarterly needle".into());
+        let blocks = lines
+            .into_iter()
+            .map(|line| MdBlock::Paragraph(vec![MdInline::Text(line)]));
+        let doc = MarkdownDoc {
+            blocks: blocks.collect(),
+            footnotes: Vec::new(),
+        };
+        let path = temp(
+            "report.docx",
+            &DocxDocument::from_markdown_doc_bytes(&doc).unwrap(),
+        );
+        let mut app = app();
+        app.open_path(&path, None);
+        let text = screen(&mut app);
+        assert!(
+            text.contains("Filler paragraph 1") && !text.contains("needle"),
+            "{text}"
+        );
+        assert!(text.contains("e open in docx  / search"), "{text}");
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        type_text(&mut app, "quarterly");
+        assert!(!app.quit && app.handoff.is_none());
+        assert!(screen(&mut app).contains("/quarterly▏"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let text = screen(&mut app);
+        assert!(text.contains("The quarterly needle"), "{text}");
+        assert!(text.contains("/quarterly: 1/1"), "{text}");
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(app.quit);
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn xlsx_tab_shows_cells_and_switches_sheets() {
+        const NS: &str = r#"xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main""#;
+        const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const SHEET_CT: &str =
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
+        let types = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="{SHEET_CT}"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="{SHEET_CT}"/></Types>"#
+        );
+        let root = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
+        );
+        let book = format!(
+            r#"<workbook {NS} xmlns:r="{REL}"><sheets><sheet name="Fruit" sheetId="1" r:id="rId1"/><sheet name="More" sheetId="2" r:id="rId2"/></sheets></workbook>"#
+        );
+        let book_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="{REL}/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#
+        );
+        let sheet = |word: &str| {
+            format!(
+                r#"<worksheet {NS}><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{word}</t></is></c><c r="B1"><v>42</v></c></row></sheetData></worksheet>"#
+            )
+        };
+        let (one, two) = (sheet("apple"), sheet("banana"));
+        let parts: [(&str, &[u8]); 6] = [
+            ("[Content_Types].xml", types.as_bytes()),
+            ("_rels/.rels", root.as_bytes()),
+            ("xl/workbook.xml", book.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", book_rels.as_bytes()),
+            ("xl/worksheets/sheet1.xml", one.as_bytes()),
+            ("xl/worksheets/sheet2.xml", two.as_bytes()),
+        ];
+        let bytes = bitefoundry_pptx::OpcPackage::create(&parts)
+            .unwrap()
+            .to_zip_bytes()
+            .unwrap();
+        let mut app = app();
+        app.open_path(&temp("book.xlsx", &bytes), None);
+        let text = screen(&mut app);
+        assert!(text.contains("apple") && text.contains("42"), "{text}");
+        assert!(text.contains("[ ] sheet 1/2: Fruit"), "{text}");
+        press(&mut app, KeyCode::Char(']'), KeyModifiers::NONE);
+        let text = screen(&mut app);
+        assert!(text.contains("banana") && !text.contains("apple"), "{text}");
+        assert!(text.contains("[ ] sheet 2/2: More"), "{text}");
+        press(&mut app, KeyCode::Char('['), KeyModifiers::NONE);
+        assert!(screen(&mut app).contains("apple"));
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn pptx_tab_lists_slides_with_their_text_and_notes() {
+        use bitefoundry_pptx::{
+            EditOptions, OpcConfig, PackagePatch, PptxDeck, PptxEdit, TextBody, TextParagraph,
+            TextRun,
+        };
+        let sp = |id: u32, text: &str| {
+            format!(
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="S{id}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"#
+            )
+        };
+        let cell = |text: &str| {
+            format!(
+                r#"<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></a:txBody></a:tc>"#
+            )
+        };
+        let slide = format!(
+            r#"<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{}<p:grpSp><p:nvGrpSpPr><p:cNvPr id="3" name="G"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{}</p:grpSp><p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="5" name="T"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="200" cy="100"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/><a:gridCol w="100"/></a:tblGrid><a:tr h="100">{}{}</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>"#,
+            sp(2, "Shape text"),
+            sp(4, "Grouped text"),
+            cell("Cell one"),
+            cell("Cell two"),
+        );
+        let deck = PptxDeck::blank().unwrap();
+        let mut patch = PackagePatch::default();
+        patch.replace("ppt/slides/slide1.xml", slide);
+        let bytes = deck.save_patched_to_bytes(&patch).unwrap();
+        let deck = PptxDeck::from_bytes(bytes, OpcConfig::default()).unwrap();
+        let run = TextRun {
+            text: "Speak slowly".into(),
+            ..TextRun::default()
+        };
+        let paragraph = TextParagraph {
+            runs: vec![run],
+            ..TextParagraph::default()
+        };
+        let body = TextBody {
+            paragraphs: vec![paragraph],
+            ..TextBody::default()
+        };
+        let slide_id = deck.slides()[0].slide_id;
+        let edits = [
+            PptxEdit::SetNotes { slide_id, body },
+            PptxEdit::AddSlide {
+                index: 1,
+                layout_part: "ppt/slideLayouts/slideLayout1.xml".into(),
+            },
+        ];
+        let (patch, _) = deck.apply_edits(&edits, &EditOptions::default()).unwrap();
+        let bytes = deck.save_patched_to_bytes(&patch).unwrap();
+        let mut app = app();
+        app.open_path(&temp("deck.pptx", &bytes), None);
+        let text = screen(&mut app);
+        for needle in [
+            "Shape text",
+            "Grouped text",
+            "Cell one | Cell two",
+            "Notes",
+            "Speak slowly",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        assert!(text.contains("e open in pptx  slide 1/2"), "{text}");
+        assert!(text.lines().any(|line| line.starts_with("2 ")), "{text}");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        let text = screen(&mut app);
+        assert!(
+            text.contains("slide 2/2") && !text.contains("Shape text"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn draws_every_kind_and_the_theme_picker() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="red"/></svg>"#;
@@ -618,7 +831,11 @@ mod tests {
         app.active = 3;
         assert!(screen(&mut app).contains("\"b\": 1"));
         app.active = 4;
-        assert!(screen(&mut app).contains("Office document"));
+        let office = screen(&mut app);
+        assert!(
+            office.contains("open it in the BiteFoundry docx app"),
+            "{office}"
+        );
         press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
         assert!(app.picker.is_some());
         screen(&mut app);

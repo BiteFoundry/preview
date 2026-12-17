@@ -340,24 +340,45 @@ fn text_view(source: &Source, password: &str, page: u32, width: u16) -> Result<S
         FileKind::Image => bail!("images have no text form; use --format image or halfblock"),
         FileKind::Binary => bail!("binary file: nothing to print as text"),
         FileKind::Office => {
-            let app = source
-                .name
-                .as_deref()
-                .and_then(office::office_app)
-                .unwrap_or("docx");
-            format!(
-                "Office document ({} bytes): open it with the BiteFoundry {app} app.",
-                source.bytes.len()
-            )
+            let name = source.name.as_deref();
+            let size = source.bytes.len();
+            match name.and_then(office::office_app) {
+                _ if name.is_some_and(office::is_legacy_office) => {
+                    office::LEGACY_OFFICE_MESSAGE.to_owned()
+                }
+                Some(app) => {
+                    format!(
+                        "Office document ({size} bytes): open it with the BiteFoundry {app} app."
+                    )
+                }
+                None => format!("Office document ({size} bytes) of unknown format."),
+            }
         }
         _ => code_data::source_lines(source, true)?.join("\n"),
     })
 }
 
-#[cfg(all(test, feature = "tui"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn office_text_names_no_app_for_legacy_or_unnamed_documents() {
+        let ole2 = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\0junk".to_vec();
+        for name in ["old.doc", "old.xls", "old.ppt"] {
+            let source = Source::new(Some(name.into()), ole2.clone(), None);
+            let text = text_view(&source, "", 1, 80).unwrap();
+            assert_eq!(text, office::LEGACY_OFFICE_MESSAGE, "{name}");
+        }
+        let stdin = Source::new(None, ole2, Some(FileKind::Office));
+        let text = text_view(&stdin, "", 1, 80).unwrap();
+        assert!(
+            text.starts_with("Office document") && !text.contains("docx"),
+            "{text}"
+        );
+    }
+
+    #[cfg(feature = "tui")]
     fn rich(kind: FileKind, raw: &str, tty: bool, tier: TerminalColorTier) -> String {
         let source = Source::new(None, raw.as_bytes().to_vec(), Some(kind));
         let mut out = Vec::new();
@@ -365,6 +386,7 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
+    #[cfg(feature = "tui")]
     #[test]
     fn rich_cat_styles_text_but_never_passes_embedded_escapes() {
         let evil = "clip \x1b]52;c;YQ==\x07 and \x1b[31mred";

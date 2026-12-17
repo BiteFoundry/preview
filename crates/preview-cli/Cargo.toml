@@ -12,7 +12,7 @@ name = "preview"
 path = "src/main.rs"
 
 [features]
-default = ["tui", "mcp", "html-js", "svg-graphics", "cdp"]
+default = ["tui", "mcp", "html-js", "svg-graphics", "cdp", "office"]
 tui = [
     "dep:bitefoundry-theme",
     "dep:bitefoundry-tui-chrome",
@@ -27,17 +27,22 @@ html-js = ["tui", "bitefoundry-tui-preview/html-js"]
 svg-graphics = ["tui", "bitefoundry-tui-preview/html-graphics"]
 # Interactive HTML view and HTML page capture through a local headless Edge/Chrome.
 cdp = ["dep:preview-cdp"]
+# Read-only .docx/.xlsx/.pptx views in the TUI.
+office = ["tui", "dep:bitefoundry-docx", "dep:bitefoundry-xlsx", "dep:bitefoundry-pptx"]
 
 [dependencies]
 anyhow.workspace = true
 base64 = { version = "0.22", optional = true }
+bitefoundry-docx = { workspace = true, optional = true }
 bitefoundry-mcp = { workspace = true, optional = true }
 bitefoundry-media.workspace = true
+bitefoundry-pptx = { workspace = true, optional = true }
 bitefoundry-runtime.workspace = true
 bitefoundry-theme = { workspace = true, optional = true }
 bitefoundry-tui-chrome = { workspace = true, optional = true }
 bitefoundry-tui-mouse = { workspace = true, optional = true }
 bitefoundry-tui-preview = { workspace = true, optional = true }
+bitefoundry-xlsx = { workspace = true, optional = true }
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.29"
 preview-cdp = { workspace = true, optional = true }

@@ -18,8 +18,9 @@ preview-core  <--  preview-cdp  <--  preview-cli (binary `preview`)
   terminal or async code.
 - `crates/preview-cli`: CLI subcommands, the TUI (feature `tui`), the stdio MCP server
   (feature `mcp`), HTML page scripts (feature `html-js`), inline SVG/canvas graphics in the
-  HTML view (feature `svg-graphics`) and the browser-backed HTML view and capture (feature
-  `cdp`: TUI `F6`, `render`/`cat`, MCP `render_page`). All five features are on by default.
+  HTML view (feature `svg-graphics`), the browser-backed HTML view and capture (feature
+  `cdp`: TUI `F6`, `render`/`cat`, MCP `render_page`) and read-only `.docx`/`.xlsx`/`.pptx`
+  views in the TUI (feature `office`). All six features are on by default.
 
 ## Local verification (run before committing)
 
@@ -65,8 +66,9 @@ cargo test -p preview-cdp --test live_cdp -- --ignored --nocapture
 - **Secrets**: no passwords in argv (`--password-env` or the TUI prompt only); never log
   passwords or raw MCP arguments.
 - **Features**: `html-js` (`bitefoundry-tui-preview/html-js`), `svg-graphics`
-  (`bitefoundry-tui-preview/html-graphics`) and `cdp` (`preview-cdp`) are on by default; keep
-  `bitefoundry-html/serve` off.
+  (`bitefoundry-tui-preview/html-graphics`), `cdp` (`preview-cdp`) and `office`
+  (`bitefoundry-{docx,xlsx,pptx}` with `tui` only) are on by default; keep
+  `bitefoundry-html/serve` and the OOXML `calc` feature (`ironcalc`) off.
   Do not bundle CJK fonts; PDFs fall back to installed ones.
 - **Shared crates**: check `BiteFoundry/bitefoundry-kit` before writing a runtime, TUI, media or MCP
   helper.
