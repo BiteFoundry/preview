@@ -1,2 +1,9 @@
 /target
 *.png
+
+# npm packaging
+node_modules/
+*.tgz
+npm/preview-*/bin/
+npm/*/LICENSE
+npm/preview/README.md
