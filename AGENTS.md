@@ -10,8 +10,9 @@ preview-core  <--  preview-cli (binary `preview`)
 
 - `crates/preview-core`: format sniffing, bounded file/stdin reads, PDF (hayro), SVG/raster,
   HTML/Markdown, code/data, Office detection and app handoff. No terminal, async or server code.
-- `crates/preview-cli`: CLI subcommands, the TUI (feature `tui`) and the stdio MCP server
-  (feature `mcp`). Both features are on by default.
+- `crates/preview-cli`: CLI subcommands, the TUI (feature `tui`), the stdio MCP server
+  (feature `mcp`), HTML page scripts (feature `html-js`) and inline SVG/canvas graphics in the
+  HTML view (feature `svg-graphics`). All four features are on by default.
 
 ## Local verification (run before committing)
 
@@ -43,8 +44,9 @@ cargo tree -p preview-cli --no-default-features --prefix none | grep -E '^(ratat
   `preview render --out <new-path>`, which refuses existing paths.
 - **Secrets**: no passwords in argv (`--password-env` or the TUI prompt only); never log
   passwords or raw MCP arguments.
-- **Features**: keep `bitefoundry-html` `graphics`/`js`/`serve`, `bitefoundry-tui-preview/html-graphics`
-  and `bitefoundry-media/svg-graphics` off. Do not bundle CJK fonts; PDFs fall back to installed ones.
+- **Features**: `html-js` (`bitefoundry-tui-preview/html-js`) and `svg-graphics`
+  (`bitefoundry-tui-preview/html-graphics`) are on by default; keep `bitefoundry-html/serve` off.
+  Do not bundle CJK fonts; PDFs fall back to installed ones.
 - **Shared crates**: check `BiteFoundry/bitefoundry-kit` before writing a runtime, TUI, media or MCP
   helper.
 - **Licenses**: `LICENSE` must contain `THIRD_PARTY_NOTICES.md` verbatim (`sync-version --check`).

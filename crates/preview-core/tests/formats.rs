@@ -1,7 +1,7 @@
 //! Format, sniffing, budget and file-safety tests for preview-core.
 
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -303,6 +303,34 @@ fn oversized_pdf_pages_are_rejected() {
             .render(0, 301.0, "")
             .is_err()
     );
+}
+
+#[test]
+fn html_and_markdown_are_not_rendered_as_images() {
+    let html = source("a.html", "<h1>Hi</h1>")
+        .render(0, 96.0, "")
+        .unwrap_err();
+    assert_eq!(
+        html.to_string(),
+        "html pixel rendering requires the cdp feature"
+    );
+    let md = source("a.md", "# Hi\n").render(0, 96.0, "").unwrap_err();
+    assert_eq!(
+        md.to_string(),
+        "markdown files are rendered as rich text and cannot be rendered as an image"
+    );
+}
+
+#[test]
+fn unc_paths_are_recognized_only_on_windows() {
+    let unc = io::is_unc_path(Path::new(r"\\server\share\a.png"));
+    assert_eq!(unc, cfg!(windows));
+    assert_eq!(
+        io::is_unc_path(Path::new(r"\\?\UNC\server\share\a.png")),
+        cfg!(windows)
+    );
+    assert!(!io::is_unc_path(Path::new(r"C:\dir\a.png")));
+    assert!(!io::is_unc_path(Path::new("dir/a.png")));
 }
 
 #[test]

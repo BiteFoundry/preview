@@ -7,41 +7,55 @@ mod worker;
 use std::borrow::Cow;
 use std::io::{self, BufWriter, IsTerminal, Stdout, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use bitefoundry_media::pixel_layer::{
     PixelLayerTracker, clamp_pixel_rect_above_status, cleanup_kitty_graphics_with_passthrough,
     delete_kitty_image_with_passthrough, flush_kitty_cleanup_if_used, mark_always_update_rects,
     parse_pixel_key, reconcile_and_emit_pixels, was_global_kitty_used,
 };
 use bitefoundry_media::{
-    ActivePixelGraphic, KITTY_PREVIEW_IMAGE_ID, TerminalGraphicsCaps,
-    probe_terminal_graphics_caps_with_passthrough, write_tmux_passthrough,
+    ActivePixelGraphic, KITTY_PREVIEW_IMAGE_ID, TerminalGraphicsCaps, TerminalImageProtocol,
+    probe_terminal_graphics_caps_cli_with_passthrough, refresh_cell_pixel_size_with_passthrough,
+    write_tmux_passthrough,
+};
+use bitefoundry_theme::{
+    DEFAULT_OSC11_TIMEOUT, discover_app_themes, discover_themes, is_no_color_env,
+    probe_terminal_brightness, resolve_auto_theme_id, shared_themes_dir,
 };
 use bitefoundry_tui_chrome::{
-    SafeCursorBackend, TerminalGuard, TerminalOptions, install_panic_hook, open_resilient_terminal,
-    register_panic_cleanup, run_with_suspended_tui,
+    EventReader, FramePacer, SafeCursorBackend, SyncGuard, TerminalGuard, TerminalOptions,
+    earliest_deadline, install_panic_hook, is_safe_terminal_area, open_resilient_terminal,
+    refresh_cell_px_paused, register_panic_cleanup, run_with_suspended_tui,
 };
-use crossterm::event;
+use bitefoundry_tui_preview::PixelLayerPlacement;
+use crossterm::event::{self, Event};
 use preview_core::office;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
 
 use crate::cli::{Mode, TuiArgs};
 use app::App;
 
 type Term = Terminal<SafeCursorBackend<CrosstermBackend<BufWriter<Stdout>>>>;
+type Events = (EventReader, Receiver<Event>);
 
 /// Set once graphics are probed so the panic hook can clean up through tmux.
 static PASSTHROUGH: AtomicBool = AtomicBool::new(false);
+/// Kitty images the last HTML frame placed (IDs `KITTY_PREVIEW_IMAGE_ID..` + this count).
+static PREV_HTML_KITTY_COUNT: AtomicU32 = AtomicU32::new(0);
 
 pub fn run(args: TuiArgs) -> Result<()> {
     let text_mode = args.text_ui || args.mode == Mode::Text;
     let mut app = App::new(&args)?;
+    let tty_input = io::stdin().is_terminal();
     if args.paths.is_empty() {
-        if io::stdin().is_terminal() {
+        if tty_input {
             app.open_path(Path::new("."), None);
         } else {
             app.open_stdin(&args.source)?;
@@ -51,6 +65,13 @@ pub fn run(args: TuiArgs) -> Result<()> {
             app.open_path(path, args.source.kind);
         }
     }
+    // Probed once, before raw mode: a later OSC 11 reply would race with key input.
+    let no_color = is_no_color_env();
+    let brightness = if no_color {
+        None
+    } else {
+        probe_terminal_brightness(DEFAULT_OSC11_TIMEOUT)
+    };
 
     install_panic_hook();
     register_panic_cleanup(panic_cleanup);
@@ -61,44 +82,99 @@ pub fn run(args: TuiArgs) -> Result<()> {
     let (caps, passthrough) = if text_mode {
         (TerminalGraphicsCaps::default(), false)
     } else {
-        probe_terminal_graphics_caps_with_passthrough(args.protocol.preference())
+        probe_terminal_graphics_caps_cli_with_passthrough(args.protocol.preference())
     };
     PASSTHROUGH.store(passthrough, Ordering::Relaxed);
+    // `<config>/preview-cli`, beside the shared `<config>/bitefoundry/themes`.
+    let catalog = match shared_themes_dir().and_then(|d| Some(d.parent()?.parent()?.to_owned())) {
+        Some(config) => discover_app_themes(&config.join("preview-cli")),
+        None => discover_themes(&[]),
+    };
+    let theme = if no_color {
+        "no-color"
+    } else {
+        resolve_auto_theme_id(brightness, "midnight-dark", "daylight-light")
+    };
+    app.set_theme_catalog(catalog, theme);
     app.set_graphics(caps, passthrough, text_mode);
+    // Piped stdin is the document, so keys are read synchronously from the terminal instead.
+    let events = if tty_input {
+        Some(EventReader::spawn_channel()?)
+    } else {
+        None
+    };
 
     let result = open_resilient_terminal(BufWriter::new(io::stdout()))
         .map_err(anyhow::Error::from)
         .and_then(|mut terminal| {
             terminal.hide_cursor()?;
             terminal.clear()?;
-            event_loop(&mut terminal, &mut app, &mut guard)
+            event_loop(&mut terminal, &mut app, &mut guard, events.as_ref())
         });
+    drop(events);
     let _ = kitty_cleanup(&mut io::stdout());
     drop(guard);
     result
 }
 
-fn event_loop(terminal: &mut Term, app: &mut App, guard: &mut TerminalGuard) -> Result<()> {
+fn event_loop(
+    terminal: &mut Term,
+    app: &mut App,
+    guard: &mut TerminalGuard,
+    events: Option<&Events>,
+) -> Result<()> {
     let mut tracker = PixelLayerTracker::default();
+    let mut pacer = FramePacer::default();
     let mut dirty = true;
     while !app.quit {
-        if dirty {
+        let now = Instant::now();
+        let frame_at = pacer.next_render_deadline(now);
+        if dirty && frame_at.is_none() {
             draw(terminal, app, &mut tracker)?;
+            pacer.mark_rendered(now);
+            dirty = false;
         }
-        let mut timeout = app.next_watch_at.saturating_duration_since(Instant::now());
-        if app.rendering() {
-            timeout = timeout.min(Duration::from_millis(20));
-        }
-        dirty = if event::poll(timeout)? {
-            app.handle_event(event::read()?);
-            true
-        } else {
-            app.tick()
+        // Wake for the next frame, the file watch or a background render, whichever is first.
+        let deadline = earliest_deadline(
+            earliest_deadline(Some(app.next_watch_at), frame_at.filter(|_| dirty)),
+            app.rendering().then(|| now + Duration::from_millis(20)),
+        )
+        .unwrap_or(app.next_watch_at);
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let event = match events {
+            Some((_, rx)) => match rx.recv_timeout(timeout) {
+                Ok(event) => Some(event),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => bail!("terminal input closed"),
+            },
+            None => event::poll(timeout)?.then(event::read).transpose()?,
         };
+        match event {
+            Some(Event::Resize(..)) => {
+                let (caps, passthrough) = (&mut app.caps, app.passthrough);
+                match events {
+                    Some((reader, _)) => refresh_cell_px_paused(Some(reader), guard, || {
+                        refresh_cell_pixel_size_with_passthrough(caps, passthrough)
+                    }),
+                    None => refresh_cell_pixel_size_with_passthrough(caps, passthrough),
+                };
+                dirty = true;
+            }
+            Some(event) => {
+                app.handle_event(event);
+                dirty = true;
+            }
+            None => dirty |= app.tick(),
+        }
         dirty |= app.poll_renders();
+        if let Some(osc52) = app.clipboard.take() {
+            let mut out = io::stdout();
+            out.write_all(osc52.as_bytes())?;
+            out.flush()?;
+        }
         if let Some((name, bin, file)) = app.handoff.take() {
             let _ = kitty_cleanup(&mut io::stdout());
-            let status = run_with_suspended_tui(terminal, guard, None, || {
+            let status = run_with_suspended_tui(terminal, guard, events.map(|(r, _)| r), || {
                 office::app_command(&bin, &file).status()
             });
             tracker = PixelLayerTracker::default();
@@ -109,31 +185,27 @@ fn event_loop(terminal: &mut Term, app: &mut App, guard: &mut TerminalGuard) -> 
     Ok(())
 }
 
-/// Draws one frame, then erases and emits terminal pixel graphics around the cell flush.
+/// Draws one frame inside a synchronized update, erasing and emitting terminal pixel graphics
+/// around the cell flush.
 fn draw(terminal: &mut Term, app: &mut App, tracker: &mut PixelLayerTracker) -> Result<()> {
-    terminal.autoresize()?;
     let size = terminal.size()?;
+    if !is_safe_terminal_area(Rect::new(0, 0, size.width, size.height)) {
+        return Ok(());
+    }
+    terminal.autoresize()?;
+    let prefix = app.html_pixel_prefix();
+    let active = active_for_view(tracker.active_placements(), prefix.as_deref());
     let mut placements = Vec::new();
-    view::draw(
-        &mut terminal.get_frame(),
-        app,
-        tracker.active_placements(),
-        &mut placements,
-    );
-    let desired: Vec<ActivePixelGraphic> = placements
+    view::draw(&mut terminal.get_frame(), app, &active, &mut placements);
+    // HTML numbers its Kitty images from `KITTY_PREVIEW_IMAGE_ID` in placement order.
+    let html_kitty = placements
         .iter()
-        .filter_map(|p| {
-            let rect = clamp_pixel_rect_above_status(p.rect, size.width, size.height)?;
-            Some(ActivePixelGraphic::new(
-                p.cache_key.clone(),
-                rect,
-                p.protocol,
-                0,
-            ))
-        })
-        .collect();
+        .filter(|p| p.payload.is_some() && p.protocol == TerminalImageProtocol::Kitty)
+        .count();
+    let (desired, deferred) = plan_graphics(placements, prefix.as_deref(), size.width, size.height);
     let passthrough = app.passthrough;
     let rendered = app.rendered_image();
+    let sync = SyncGuard::begin()?;
     reconcile_and_emit_pixels(
         tracker,
         &mut io::stdout(),
@@ -142,7 +214,8 @@ fn draw(terminal: &mut Term, app: &mut App, tracker: &mut PixelLayerTracker) -> 
         |out, plan| {
             out.flush()?;
             if passthrough && (plan.delete_kitty || plan.emit_desired) {
-                delete_kitty_image_with_passthrough(out, KITTY_PREVIEW_IMAGE_ID, true)?;
+                delete_owned_kitty(out)?;
+                PREV_HTML_KITTY_COUNT.store(html_kitty as u32, Ordering::Relaxed);
             }
             if plan.erase_and_redraw {
                 mark_always_update_rects(terminal.current_buffer_mut(), &plan.erase_rects);
@@ -150,19 +223,26 @@ fn draw(terminal: &mut Term, app: &mut App, tracker: &mut PixelLayerTracker) -> 
             terminal.apply_buffer_with_cursor(None)?;
             Ok(())
         },
-        |_, graphic| {
-            let (key, image) = rendered?;
-            let parsed = parse_pixel_key(&graphic.cache_key);
-            if parsed.base_key != key || !image.protocol.is_pixel() {
-                return None;
-            }
-            let full = || image.pixel_payload.as_deref().map(Cow::Borrowed);
-            let payload = match parsed.crop {
-                Some((x, y, w, h)) => image
-                    .viewport_pixel_payload_cow(x, y, w, h)
-                    .map(|(payload, _, _)| payload)
-                    .or_else(|| (image.cols <= w && image.rows <= h).then(full).flatten())?,
-                None => full()?,
+        |idx, graphic| {
+            let payload = match deferred.get(idx) {
+                Some(Some(inline)) => Cow::Borrowed(&**inline),
+                _ => {
+                    let (key, image) = rendered?;
+                    let parsed = parse_pixel_key(&graphic.cache_key);
+                    if parsed.base_key != key || !image.protocol.is_pixel() {
+                        return None;
+                    }
+                    let full = || image.pixel_payload.as_deref().map(Cow::Borrowed);
+                    match parsed.crop {
+                        Some((x, y, w, h)) => image
+                            .viewport_pixel_payload_cow(x, y, w, h)
+                            .map(|(payload, _, _)| payload)
+                            .or_else(|| {
+                                (image.cols <= w && image.rows <= h).then(full).flatten()
+                            })?,
+                        None => full()?,
+                    }
+                }
             };
             if !passthrough {
                 return Some(payload);
@@ -172,16 +252,69 @@ fn draw(terminal: &mut Term, app: &mut App, tracker: &mut PixelLayerTracker) -> 
             String::from_utf8(wrapped).ok().map(Cow::Owned)
         },
     )?;
+    sync.finish()?;
     Ok(())
 }
 
-/// Removes Kitty images this process placed; in tmux only our own image ID is deleted.
+/// Clamps placements above the status line into the graphics to emit and, in lockstep, their
+/// inline payloads (HTML graphics carry their own). HTML keys get `prefix`
+/// (`t{tab_id}:g{generation}:`) so another tab or a reload never reuses them.
+fn plan_graphics(
+    placements: Vec<PixelLayerPlacement>,
+    prefix: Option<&str>,
+    width: u16,
+    height: u16,
+) -> (Vec<ActivePixelGraphic>, Vec<Option<Arc<str>>>) {
+    let (mut desired, mut deferred) = (Vec::new(), Vec::new());
+    for p in placements {
+        if let Some(rect) = clamp_pixel_rect_above_status(p.rect, width, height) {
+            let key = match prefix {
+                Some(prefix) => format!("{prefix}{}", p.cache_key),
+                None => p.cache_key,
+            };
+            let len = p.payload.as_deref().map_or(0, str::len);
+            desired.push(ActivePixelGraphic::new(key, rect, p.protocol, len));
+            deferred.push(p.payload);
+        }
+    }
+    (desired, deferred)
+}
+
+/// The graphics on screen as the current view knows them: an HTML view sees only its own,
+/// with `prefix` removed.
+fn active_for_view(active: &[ActivePixelGraphic], prefix: Option<&str>) -> Vec<ActivePixelGraphic> {
+    let Some(prefix) = prefix else {
+        return active.to_vec();
+    };
+    active
+        .iter()
+        .filter_map(|g| {
+            let key = g.cache_key.strip_prefix(prefix)?;
+            Some(ActivePixelGraphic {
+                cache_key: key.to_owned(),
+                ..g.clone()
+            })
+        })
+        .collect()
+}
+
+/// Deletes each Kitty image ID this process owns; inside tmux the global `d=A` would also
+/// clear other panes.
+fn delete_owned_kitty(out: &mut impl Write) -> io::Result<()> {
+    let count = PREV_HTML_KITTY_COUNT.load(Ordering::Relaxed).max(1);
+    for id in KITTY_PREVIEW_IMAGE_ID..KITTY_PREVIEW_IMAGE_ID + count {
+        delete_kitty_image_with_passthrough(out, id, true)?;
+    }
+    Ok(())
+}
+
+/// Removes Kitty images this process placed; in tmux only our own image IDs are deleted.
 fn kitty_cleanup(out: &mut impl Write) -> io::Result<()> {
     if !PASSTHROUGH.load(Ordering::Relaxed) {
         return flush_kitty_cleanup_if_used(out, false).map(drop);
     }
     if was_global_kitty_used() {
-        delete_kitty_image_with_passthrough(out, KITTY_PREVIEW_IMAGE_ID, true)?;
+        delete_owned_kitty(out)?;
     }
     cleanup_kitty_graphics_with_passthrough(out, true)
 }
@@ -442,179 +575,177 @@ mod tests {
         assert!(screen(&mut app).contains("blob.bin"));
     }
 
-    #[cfg(feature = "pixel-html")]
-    fn draw_sized(
-        app: &mut App,
-        width: u16,
-        height: u16,
-    ) -> (String, Vec<bitefoundry_tui_preview::PixelLayerPlacement>) {
-        let mut terminal = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
-        let mut placements = Vec::new();
-        terminal
-            .draw(|frame| view::draw(frame, app, &[], &mut placements))
-            .unwrap();
-        let mut out = String::new();
-        for (i, cell) in terminal.backend().buffer().content().iter().enumerate() {
-            if i > 0 && i % usize::from(width) == 0 {
-                out.push('\n');
-            }
-            out.push_str(cell.symbol());
-        }
-        (out, placements)
+    fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
     }
 
-    #[cfg(feature = "pixel-html")]
+    /// Screen cell (column, row) where `needle` starts.
+    fn find(app: &mut App, needle: &str) -> (u16, u16) {
+        let text = screen(app);
+        let (row, line) = (text.lines().enumerate())
+            .find(|(_, line)| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} not on screen:\n{text}"));
+        let col = line[..line.find(needle).unwrap()].chars().count();
+        (col as u16, row as u16)
+    }
+
     #[test]
-    fn html_tab_switches_on_set_graphics_toggles_f6_raw_reloads_and_respects_viewports() {
-        use bitefoundry_media::pixel_layer::parse_pixel_key;
-        use bitefoundry_media::{TerminalGraphicsCaps, TerminalImageProtocol as P};
-        use bitefoundry_tui_preview::HtmlPreviewMode;
-
-        let path = temp(
-            "report.html",
-            b"<body style=\"margin:0\"><div style=\"height:2400px\">hello</div></body>",
-        );
+    fn markdown_and_html_open_as_rich_text_and_close_like_images() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"/>"#;
         let mut app = app();
-        app.open_path(&path, None);
-        let other = temp("other.txt", b"x\n");
-        app.open_path(&other, None);
-        app.active = 0;
-        let orig_path = app.tabs[0].path.clone();
-
-        let kitty = TerminalGraphicsCaps {
-            protocol: P::Kitty,
-            cell_px: (10, 20),
-            cell_px_exact: true,
-        };
-        app.set_graphics(kitty, false, false);
-        assert_eq!((app.active, app.tabs[0].path.clone()), (0, orig_path));
-        let orig_id = match &app.tabs[0].body {
-            Body::Visual(v) => v.id,
-            _ => panic!("expected pixel visual body after set_graphics(Kitty)"),
-        };
-
-        let wait = |app: &mut App, w: u16, h: u16| {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            loop {
-                let (_, pl) = draw_sized(app, w, h);
-                if !app.rendering() {
-                    return pl;
-                }
-                assert!(Instant::now() < deadline, "html render timed out");
-                app.poll_renders();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-        let _ = wait(&mut app, 78, 24);
-        // Protocol viewport / crop checks (including Sixel 74x19 inner and narrow 16x8, 5x6, 3x2).
-        for (proto, exact, w, h) in [
-            (P::Kitty, true, 78, 24),
-            (P::ITerm2, true, 78, 24),
-            (P::Sixel, true, 78, 24),
-            (P::Sixel, false, 78, 24),
-            (P::Halfblock, true, 78, 24),
-            (P::Kitty, true, 16, 10),
-        ] {
-            app.set_graphics(
-                TerminalGraphicsCaps {
-                    protocol: proto,
-                    cell_px: (10, 20),
-                    cell_px_exact: exact,
-                },
-                false,
-                false,
-            );
-            if let Body::Visual(v) = &mut app.tabs[0].body {
-                v.state.protocol = proto;
-            }
-            if matches!(app.tabs[0].body, Body::Html(_)) {
-                press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
-            }
-            let pl = wait(&mut app, w, h);
-            let Body::Visual(v) = &app.tabs[0].body else {
-                panic!("visual")
-            };
-            assert_eq!(
-                v.state.last_layout.max_pan_x, 0,
-                "{proto:?} {exact} {w}x{h}"
-            );
-            assert_eq!(
-                v.state.last_layout.max_pan_y, 0,
-                "{proto:?} {exact} {w}x{h}"
-            );
-            if proto.is_pixel() {
-                for p in &pl {
-                    assert!(parse_pixel_key(&p.cache_key).crop.is_none(), "{p:?}");
-                }
-            } else {
-                assert!(pl.is_empty());
-                if let Some((_, r)) = &v.rendered {
-                    assert!(r.cols <= w && r.lines.len() <= usize::from(h));
-                }
-            }
+        app.open_path(&temp("rich.md", b"# Title\n"), None);
+        app.open_path(&temp("rich.html", b"<h1>Hi</h1>"), None);
+        app.open_path(&temp("rich.svg", svg), None);
+        assert!(
+            app.tabs[..2]
+                .iter()
+                .all(|t| matches!(t.body, Body::Html(_)))
+        );
+        assert!(matches!(app.tabs[2].body, Body::Visual(_)));
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         }
+        assert!(app.tabs.is_empty());
+        assert!(
+            app.show_tree && app.tree_focus,
+            "the last close opens the tree"
+        );
+    }
 
-        // Shrink to tiny 5x8 (content 5x6 -> inner 3x3 -> html_viewport None) and 3x4, then restore.
-        app.set_graphics(kitty, false, false);
-        let pl_tiny = wait(&mut app, 5, 8);
-        assert!(pl_tiny.is_empty());
-        let pl_min = wait(&mut app, 3, 4);
-        assert!(pl_min.is_empty());
-        let pl_restored = wait(&mut app, 78, 24);
-        assert!(!pl_restored.is_empty());
+    #[cfg(feature = "html-js")]
+    #[test]
+    fn arrow_right_reaches_the_page_script() {
+        let deck = br#"<div id="s1">Slide One</div><div id="s2" hidden>Slide Two</div>
+            <script>
+              document.addEventListener('keydown', function (e) {
+                if (e.key === 'ArrowRight') {
+                  document.getElementById('s1').hidden = true;
+                  document.getElementById('s2').hidden = false;
+                  e.preventDefault();
+                }
+              });
+            </script>"#;
+        let mut app = app();
+        app.open_path(&temp("deck.html", deck), None);
+        assert!(screen(&mut app).contains("Slide One"));
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        let text = screen(&mut app);
+        assert!(
+            text.contains("Slide Two") && !text.contains("Slide One"),
+            "{text}"
+        );
+    }
 
-        // Scroll, then hot reload to shorter content and verify clamp & override persistence.
-        press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
-        let _ = wait(&mut app, 78, 24);
-        std::fs::write(&path, b"<body style=\"margin:0\"><p>short</p></body>").unwrap();
-        app.next_watch_at = Instant::now();
+    #[test]
+    fn html_link_follows_on_release_but_a_drag_selects_and_copies() {
+        let page = br#"<p><a href="ftp://example.invalid/x">follow me</a></p>"#;
+        let mut app = app();
+        app.open_path(&temp("link.html", page), None);
+        let focused = |app: &App| match &app.tabs[0].body {
+            Body::Html(state) => state.session.focused_control,
+            _ => unreachable!(),
+        };
+
+        let (x, y) = find(&mut app, "follow");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+        assert_eq!(focused(&app), None, "nothing activates on press");
+        screen(&mut app);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x + 6, y);
+        screen(&mut app);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x + 6, y);
+        assert_eq!(focused(&app), None, "a drag never follows the link");
+        assert!(app.status.starts_with("copied"), "{}", app.status);
+        assert!(app.clipboard.take().unwrap().contains("]52;c;"));
+
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x, y);
+        assert!(focused(&app).is_some(), "a click follows the link");
+    }
+
+    #[test]
+    fn html_graphics_keys_are_scoped_to_their_tab_and_reload() {
+        use bitefoundry_media::TerminalImageProtocol as P;
+        use bitefoundry_tui_preview::PixelLayerPlacement;
+        use ratatui::layout::Rect;
+
+        let mut app = app();
+        app.open_path(&temp("scoped.html", b"<p>a</p>"), None);
+        assert_eq!(app.html_pixel_prefix().as_deref(), Some("t1:g0:"));
         press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
-        let _ = wait(&mut app, 78, 24);
-        if let Body::Visual(v) = &app.tabs[0].body {
-            assert_eq!(v.html.unwrap().scroll_y, 0);
-        } else {
-            panic!("expected pixel body preserved on reload");
-        }
+        assert_eq!(app.html_pixel_prefix().as_deref(), Some("t1:g1:"));
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"/>"#;
+        app.open_path(&temp("scoped.svg", svg), None);
+        assert_eq!(app.html_pixel_prefix(), None);
 
-        // Ctrl+T theme picker preview and cancel restores background and clears placements while open.
-        let orig_bg = app.preview_bg();
-        press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
-        let (_, pl_picker) = draw_sized(&mut app, 78, 24);
-        assert!(pl_picker.is_empty());
-        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-        let _ = draw_sized(&mut app, 78, 24);
-        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        assert_eq!(app.preview_bg(), orig_bg);
+        let rect = Rect::new(0, 0, 4, 2);
+        let html = PixelLayerPlacement::new("html:n1", rect, P::Kitty, Some("PAYLOAD".into()));
+        let (desired, deferred) = super::plan_graphics(vec![html], Some("t1:g1:"), 80, 24);
+        assert_eq!(desired[0].cache_key, "t1:g1:html:n1");
+        assert_eq!(deferred[0].as_deref(), Some("PAYLOAD"));
+        let seen = super::active_for_view(&desired, Some("t1:g1:"));
+        assert_eq!(seen[0].cache_key, "html:n1");
+        assert!(super::active_for_view(&desired, Some("t1:g0:")).is_empty());
+        assert!(super::active_for_view(&desired, Some("t2:g1:")).is_empty());
 
-        // `m` switches directly to raw mode; `F6` switches back preserving id.
-        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
-        match &app.tabs[0].body {
-            Body::Html(h) => assert_eq!(h.state.mode(), HtmlPreviewMode::Raw),
-            _ => panic!("expected Html body"),
-        }
-        press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
-        match &app.tabs[0].body {
-            Body::Visual(v) => assert!(v.id >= orig_id),
-            _ => panic!("expected Visual body"),
-        }
+        let image = PixelLayerPlacement::new("preview:2:0", rect, P::Kitty, None);
+        let (desired, deferred) = super::plan_graphics(vec![image], None, 80, 24);
+        assert_eq!(desired[0].cache_key, "preview:2:0");
+        assert_eq!(deferred, [None]);
+        assert_eq!(super::active_for_view(&desired, None), desired);
+    }
 
-        // `--text-ui` keeps Halfblock on mouse clicks.
-        app.set_graphics(TerminalGraphicsCaps::default(), false, true);
-        let _ = wait(&mut app, 78, 24);
-        let proto_btn = match &app.tabs[0].body {
-            Body::Visual(v) => v.state.last_layout.protocol_button,
-            _ => panic!("visual"),
-        };
-        if proto_btn.width > 0 && proto_btn.height > 0 {
-            app.handle_event(Event::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: proto_btn.x,
-                row: proto_btn.y,
-                modifiers: KeyModifiers::NONE,
-            }));
-        }
-        if let Body::Visual(v) = &app.tabs[0].body {
-            assert_eq!(v.state.protocol, P::Halfblock);
-        }
+    #[test]
+    fn text_view_scrollbar_drag_selection_and_tree_divider() {
+        let lines: String = (1..=100).map(|i| format!("line {i}\n")).collect();
+        let mut app = app();
+        app.open_path(&temp("long.txt", lines.as_bytes()), None);
+        screen(&mut app);
+        let bar = app.hits.text_scrollbar.expect("100 lines overflow 18 rows");
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            bar.track.x,
+            bar.track.bottom() - 1,
+        );
+        assert!(
+            app.tabs[0].body.text_view().unwrap().top > 0,
+            "track click pages down"
+        );
+
+        let (x, y) = find(&mut app, "line");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+        screen(&mut app);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x + 3, y);
+        screen(&mut app);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x + 3, y);
+        assert_eq!(app.status, "copied 4 characters");
+
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::NONE);
+        screen(&mut app);
+        let divider = app.hits.divider;
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            divider.x,
+            5,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            divider.x - 10,
+            5,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            divider.x - 10,
+            5,
+        );
+        assert_eq!(app.tree_width, 20);
     }
 }

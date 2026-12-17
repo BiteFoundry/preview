@@ -332,19 +332,11 @@ fn tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::read_only(
             "render_page",
-            if cfg!(feature = "pixel-html") {
-                "A PDF page, HTML/Markdown page (1024x768 CSS px at dpi/96), SVG or image as base64 PNG (at most 4 MiB; lower dpi if larger)."
-            } else {
-                "A PDF page, SVG or image as base64 PNG (at most 4 MiB; lower dpi if larger)."
-            },
+            "A PDF page, SVG or image as base64 PNG (at most 4 MiB; lower dpi if larger).",
             schema(
                 json!({
                     "path": path,
-                    "page": count(if cfg!(feature = "pixel-html") {
-                        "1-based PDF page or 1024x768 CSS px HTML/Markdown slice (default 1)"
-                    } else {
-                        "1-based PDF page (default 1)"
-                    }),
+                    "page": count("1-based PDF page (default 1)"),
                     "dpi": { "type": "number", "exclusiveMinimum": 0, "maximum": MAX_DPI, "description": "Default 150" },
                     "password": password,
                 }),
@@ -612,57 +604,16 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(feature = "pixel-html")]
     #[test]
-    fn render_page_renders_html_and_blocks_outside_assets() {
-        let base = root("html");
-        let (inside, outside) = (base.join("in"), base.join("out"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        let red_png = RenderedPage {
-            width: 8,
-            height: 8,
-            rgba: [255, 0, 0, 255].repeat(64),
-        }
-        .to_png()
-        .unwrap();
-        std::fs::write(outside.join("secret.png"), &red_png).unwrap();
-        std::fs::write(
-            inside.join("page.html"),
-            r#"<body style="margin:0;background:#102030"><img src="../out/secret.png" width="8" height="8"><img src="link/secret.png" width="8" height="8"></body>"#,
-        )
-        .unwrap();
-        #[cfg(windows)]
-        {
-            let status = std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(inside.join("link"))
-                .arg(&outside)
-                .stdout(std::process::Stdio::null())
-                .status()
-                .unwrap();
-            assert!(status.success());
-        }
-        let handler = Handler::new(&inside).unwrap();
-        let out = call(
-            &handler,
-            "render_page",
-            json!({ "path": "page.html", "dpi": 48 }),
-        )
-        .unwrap();
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(out["png_base64"].as_str().unwrap())
-            .unwrap();
-        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-        let decoded = Source::new(None, png, None).render(0, 96.0, "").unwrap();
-        assert!(
-            !decoded
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|c| c[0] > 200 && c[1] < 30 && c[2] < 30)
-        );
-        std::fs::remove_dir_all(&base).unwrap();
+    fn render_page_refuses_html_and_markdown() {
+        let dir = root("rich");
+        std::fs::write(dir.join("page.html"), "<h1>Hi</h1>").unwrap();
+        std::fs::write(dir.join("notes.md"), "# Hi\n").unwrap();
+        let handler = Handler::new(&dir).unwrap();
+        let html = call(&handler, "render_page", json!({ "path": "page.html" }));
+        assert!(html.unwrap_err().contains("requires the cdp feature"));
+        let md = call(&handler, "render_page", json!({ "path": "notes.md" }));
+        assert!(md.unwrap_err().contains("rendered as rich text"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

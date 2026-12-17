@@ -8,54 +8,27 @@ repository.workspace = true
 description = "Pure-Rust, UI-agnostic file preview engine (PDF, HTML, Markdown, SVG, raster images, code and data) for BiteFoundry preview and StackBite."
 
 [features]
-default = ["pixel-html"]
-pixel-html = [
-    "dep:anyrender",
-    "dep:anyrender_vello_cpu",
-    "dep:blitz-dom",
-    "dep:blitz-html",
-    "dep:blitz-paint",
-    "dep:blitz-traits",
-    "dep:data-url",
-    "dep:fontique",
-    "dep:peniko",
-    "dep:roxmltree",
-    "dep:url",
-]
+default = []
 
 [dependencies]
 anyhow.workspace = true
-anyrender = { version = "0.15", optional = true }
-anyrender_vello_cpu = { version = "0.19", default-features = false, optional = true }
 bitefoundry-html.workspace = true
 bitefoundry-runtime.workspace = true
-blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["svg", "system-fonts", "floats", "woff"], optional = true }
-blitz-html = { version = "=0.3.0-beta.6", default-features = false, optional = true }
-blitz-paint = { version = "=0.3.0-beta.6", default-features = false, features = ["svg"], optional = true }
-blitz-traits = { version = "=0.3.0-beta.6", default-features = false, optional = true }
 csv = "1.4"
-data-url = { version = "0.3", optional = true }
 flate2 = "1"
 fontdb = "0.24"
-fontique = { version = "0.13", default-features = false, features = ["fontconfig-dlopen"], optional = true }
 hayro = "0.10"
 hayro-cmap = "0.1"
 hayro-font = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
-peniko = { version = "0.6", optional = true }
 resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
-roxmltree = { version = "0.21", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 unicode-width = "0.2"
-url = { version = "2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
-
-[package.metadata.cargo-machete]
-ignored = ["fontique"]

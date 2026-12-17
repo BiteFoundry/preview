@@ -43,6 +43,25 @@ pub fn reject_unsafe_windows_path(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Reports whether `path` is a Windows UNC share path (`\\server\share` or `\\?\UNC\`). Always
+/// `false` on other platforms.
+pub fn is_unc_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        matches!(
+            path.components().next(),
+            Some(Component::Prefix(p))
+                if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Opens `path` for reading only if it is a regular on-disk file. Never blocks on FIFOs or
 /// devices; with `no_follow` a final symlink or reparse point is refused.
 pub fn open_regular_file(path: &Path, no_follow: bool) -> io::Result<File> {
