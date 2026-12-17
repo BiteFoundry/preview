@@ -1,0 +1,101 @@
+#!/usr/bin/env node
+// Sync the workspace version from Cargo.toml to all npm/*/package.json manifests
+// (including optionalDependencies of the root package), and check that LICENSE carries
+// THIRD_PARTY_NOTICES.md verbatim (LICENSE is what ships in archives and npm packages).
+//
+// Usage:
+//   node scripts/sync-version.mjs           # update files in place
+//   node scripts/sync-version.mjs --check   # exit 1 if anything is out of date
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CHECK = process.argv.includes('--check');
+
+function readText(name) {
+  return fs.readFileSync(path.join(ROOT, name), 'utf8').replace(/\r\n/g, '\n');
+}
+
+function readCargoVersion() {
+  const text = readText('Cargo.toml');
+  const section = text.match(/^\[workspace\.package\]([\s\S]*?)(?=^\[|$(?![\s\S]))/m);
+  if (!section) {
+    throw new Error('could not find [workspace.package] in Cargo.toml');
+  }
+  const version = section[1].match(/^\s*version\s*=\s*"([^"]+)"\s*$/m);
+  if (!version) {
+    throw new Error('could not find version in [workspace.package]');
+  }
+  return version[1];
+}
+
+function checkNotices() {
+  const notices = readText('THIRD_PARTY_NOTICES.md').trim();
+  if (!readText('LICENSE').includes(notices)) {
+    throw new Error('LICENSE does not contain THIRD_PARTY_NOTICES.md verbatim; append it after the MIT text');
+  }
+}
+
+function collectManifests() {
+  const npmDir = path.join(ROOT, 'npm');
+  return fs
+    .readdirSync(npmDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => path.join(npmDir, entry.name, 'package.json'))
+    .filter((file) => fs.existsSync(file))
+    .sort();
+}
+
+function main() {
+  const version = readCargoVersion();
+  if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
+    throw new Error(`Cargo.toml version "${version}" is not a valid semver version`);
+  }
+  checkNotices();
+
+  const files = collectManifests();
+  if (files.length === 0) {
+    throw new Error('no npm/*/package.json manifests found');
+  }
+  const manifests = files.map((file) => ({ file, data: JSON.parse(fs.readFileSync(file, 'utf8')) }));
+  const names = new Set(manifests.map(({ data }) => data.name));
+
+  let changed = 0;
+  for (const { file, data } of manifests) {
+    const relative = path.relative(ROOT, file);
+    for (const dep of Object.keys(data.optionalDependencies ?? {})) {
+      if (!names.has(dep)) {
+        throw new Error(`${relative} lists optionalDependency "${dep}" but no npm/*/package.json has that name`);
+      }
+      data.optionalDependencies[dep] = version;
+    }
+    const previous = data.version;
+    data.version = version;
+
+    const next = `${JSON.stringify(data, null, 2)}\n`;
+    if (fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n') === next) continue;
+    changed += 1;
+    if (CHECK) {
+      console.error(`[sync-version] out of date: ${relative}`);
+    } else {
+      fs.writeFileSync(file, next);
+      console.log(`[sync-version] ${relative}: ${previous ?? '(none)'} -> ${version}`);
+    }
+  }
+
+  if (CHECK && changed > 0) {
+    console.error(`[sync-version] ${changed} file(s) need updating; run node scripts/sync-version.mjs`);
+    process.exitCode = 1;
+  } else {
+    console.log(`[sync-version] all ${files.length} package versions are ${version}; LICENSE carries the notices`);
+  }
+}
+
+try {
+  main();
+} catch (error) {
+  console.error(`[sync-version] ${error.message}`);
+  process.exit(1);
+}

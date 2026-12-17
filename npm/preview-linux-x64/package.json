@@ -1,0 +1,23 @@
+{
+  "name": "@bitefoundry/preview-linux-x64",
+  "version": "0.1.0",
+  "description": "Prebuilt preview binary for Linux x64 (glibc)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/preview.git",
+    "directory": "npm/preview-linux-x64"
+  },
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "bin/"
+  ]
+}

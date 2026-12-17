@@ -1,0 +1,37 @@
+{
+  "name": "@bitefoundry/preview",
+  "version": "0.1.0",
+  "description": "Terminal previewer for PDF, HTML, Markdown, SVG, images, code and data, with a read-only MCP server",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/preview.git",
+    "directory": "npm/preview"
+  },
+  "license": "MIT",
+  "bin": {
+    "preview": "bin/preview.js"
+  },
+  "files": [
+    "bin/preview.js",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "preview",
+    "pdf",
+    "markdown",
+    "terminal",
+    "tui",
+    "mcp"
+  ],
+  "optionalDependencies": {
+    "@bitefoundry/preview-win32-x64": "0.1.0",
+    "@bitefoundry/preview-win32-arm64": "0.1.0",
+    "@bitefoundry/preview-darwin-x64": "0.1.0",
+    "@bitefoundry/preview-darwin-arm64": "0.1.0",
+    "@bitefoundry/preview-linux-x64": "0.1.0",
+    "@bitefoundry/preview-linux-arm64": "0.1.0"
+  }
+}

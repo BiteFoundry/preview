@@ -1,0 +1,33 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release:
+    permissions:
+      contents: write # create GitHub Release and upload release assets
+      id-token: write # npm Trusted Publishing and GitHub build provenance OIDC
+      attestations: write # publish GitHub artifact provenance attestations
+    uses: BiteFoundry/.github/.github/workflows/reusable-rust-release.yml@c7301e4ef25c59f1fcb85a585321a4db51f67552 # v1.2.2
+    with:
+      binary: preview
+      cargo-package: preview-cli
+      root-npm-dir: npm/preview
+      copy-readme-to-root-npm: true
+      release-summary: 'Prebuilt `preview` binary: terminal previewer for PDF, HTML, Markdown, SVG, images, code and data, with tabs, hot reload, stdin pipes and a read-only stdio MCP server.'
+      workspace: true
+      check-no-default-features: true
+      ci-profile: ci
+      post-check: sync-version
+      glibc-version: "2.28"
+      macos-deployment-target: "11.0"
