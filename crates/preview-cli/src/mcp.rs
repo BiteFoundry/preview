@@ -16,9 +16,23 @@ use preview_core::{DEFAULT_DPI, FileKind, MAX_DPI, Source, pdf, sniff};
 use serde_json::{Value, json};
 
 use crate::cli::parse_pages;
+#[cfg(feature = "cdp")]
+use crate::output::capture_html;
+#[cfg(feature = "cdp")]
+use preview_cdp::{CancelHandle, NetworkPolicy};
 
 /// Largest PNG `render_page` returns; its base64 stays well inside the output budget.
 const MAX_PNG_BYTES: usize = 4 << 20;
+
+#[cfg(feature = "cdp")]
+const RENDER_PAGE_ABOUT: &str = "A PDF page, SVG, image or HTML page (rendered offline at 1024x768 CSS px) as base64 PNG (at most 4 MiB; lower dpi if larger).";
+#[cfg(not(feature = "cdp"))]
+const RENDER_PAGE_ABOUT: &str =
+    "A PDF page, SVG or image as base64 PNG (at most 4 MiB; lower dpi if larger).";
+#[cfg(feature = "cdp")]
+const RENDER_PAGE_PAGE: &str = "1-based PDF page or 1024x768 CSS-pixel HTML page (default 1)";
+#[cfg(not(feature = "cdp"))]
+const RENDER_PAGE_PAGE: &str = "1-based PDF page (default 1)";
 
 pub fn config() -> McpServerConfig {
     McpServerConfig::new("preview", env!("CARGO_PKG_VERSION"))
@@ -72,21 +86,54 @@ impl McpHandler for Handler {
     ) -> BoxFuture<'a, Result<ToolCallOutput, McpError>> {
         let (scope, tool) = (self.scope.clone(), name.to_owned());
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || scope.call(&tool, &args))
-                .await
-                .map_err(|err| McpError::internal(format!("{name} failed: {err}")))?
+            // A dropped (cancelled) call kills the capture browser instead of leaving it running.
+            #[cfg(feature = "cdp")]
+            let (cancel, _kill_on_drop) = {
+                let cancel = CancelHandle::new();
+                (cancel.clone(), CancelOnDrop(cancel))
+            };
+            tokio::task::spawn_blocking(move || {
+                scope.call(
+                    &tool,
+                    &args,
+                    #[cfg(feature = "cdp")]
+                    &cancel,
+                )
+            })
+            .await
+            .map_err(|err| McpError::internal(format!("{name} failed: {err}")))?
         })
     }
 }
 
+/// Kills a running HTML capture when its tool call is dropped.
+#[cfg(feature = "cdp")]
+struct CancelOnDrop(CancelHandle);
+
+#[cfg(feature = "cdp")]
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 impl Scope {
-    fn call(&self, name: &str, args: &Value) -> Result<ToolCallOutput, McpError> {
+    fn call(
+        &self,
+        name: &str,
+        args: &Value,
+        #[cfg(feature = "cdp")] cancel: &CancelHandle,
+    ) -> Result<ToolCallOutput, McpError> {
         let args = Args::new(args)?;
         let result = match name {
             "inspect_file" => self.inspect_file(&args),
             "read_text" => self.read_text(&args),
             "search_file" => self.search_file(&args),
-            "render_page" => self.render_page(&args),
+            "render_page" => self.render_page(
+                &args,
+                #[cfg(feature = "cdp")]
+                cancel,
+            ),
             "list_dir" => self.list_dir(&args),
             other => return Err(McpError::unknown_tool(other)),
         };
@@ -118,7 +165,7 @@ impl Scope {
         if let Some(dir) = path.parent() {
             source = source.with_base_dir(dir.to_path_buf());
         }
-        Ok(source)
+        Ok(source.with_path(path))
     }
 
     fn inspect_file(&self, args: &Args) -> anyhow::Result<Value> {
@@ -208,7 +255,11 @@ impl Scope {
         Ok(json!({ "matches": matches, "truncated": truncated }))
     }
 
-    fn render_page(&self, args: &Args) -> anyhow::Result<Value> {
+    fn render_page(
+        &self,
+        args: &Args,
+        #[cfg(feature = "cdp")] cancel: &CancelHandle,
+    ) -> anyhow::Result<Value> {
         args.reject_unknown(&["path", "page", "dpi", "password"])?;
         let (path, password) = (args.required_str("path")?, password(args)?);
         let page = args.bounded_usize("page", 1, 1, usize::MAX)?;
@@ -222,8 +273,21 @@ impl Scope {
                     McpError::invalid_params(format!("'dpi' must be in (0, {MAX_DPI}]"))
                 })?,
         };
-        let rendered = self.load(&path)?.render(page - 1, dpi, &password)?;
-        let png = rendered.to_png()?;
+        let source = self.load(&path)?;
+        let (width, height, png) = match source.kind {
+            // Offline: the page sees only files beside it, never the network.
+            #[cfg(feature = "cdp")]
+            FileKind::Html => {
+                let (offline, cancel) = (NetworkPolicy::Offline, Some(cancel));
+                let page =
+                    capture_html(&source, page - 1, dpi, DEFAULT_MAX_BYTES, offline, cancel)?;
+                (page.width, page.height, page.png)
+            }
+            _ => {
+                let rendered = source.render(page - 1, dpi, &password)?;
+                (rendered.width, rendered.height, rendered.to_png()?)
+            }
+        };
         anyhow::ensure!(
             png.len() <= MAX_PNG_BYTES,
             "PNG is {} bytes, over the {MAX_PNG_BYTES}-byte limit: retry with a lower dpi",
@@ -231,8 +295,8 @@ impl Scope {
         );
         Ok(json!({
             "mime_type": "image/png",
-            "width": rendered.width,
-            "height": rendered.height,
+            "width": width,
+            "height": height,
             "png_base64": base64::engine::general_purpose::STANDARD.encode(png),
         }))
     }
@@ -332,11 +396,11 @@ fn tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::read_only(
             "render_page",
-            "A PDF page, SVG or image as base64 PNG (at most 4 MiB; lower dpi if larger).",
+            RENDER_PAGE_ABOUT,
             schema(
                 json!({
                     "path": path,
-                    "page": count("1-based PDF page (default 1)"),
+                    "page": count(RENDER_PAGE_PAGE),
                     "dpi": { "type": "number", "exclusiveMinimum": 0, "maximum": MAX_DPI, "description": "Default 150" },
                     "password": password,
                 }),
@@ -592,6 +656,11 @@ mod tests {
                 "list_dir"
             ]
         );
+        let render = &tools[3];
+        assert_eq!(render["annotations"]["idempotentHint"], json!(true));
+        let about = render["description"].as_str().unwrap();
+        assert_eq!(about.contains("HTML"), cfg!(feature = "cdp"), "{about}");
+        assert!(!about.contains("Markdown"), "{about}");
         for tool in tools {
             assert_eq!(tool["annotations"]["readOnlyHint"], json!(true), "{tool}");
             validate_schema_additional_properties(&tool["inputSchema"]).unwrap();
@@ -610,8 +679,12 @@ mod tests {
         std::fs::write(dir.join("page.html"), "<h1>Hi</h1>").unwrap();
         std::fs::write(dir.join("notes.md"), "# Hi\n").unwrap();
         let handler = Handler::new(&dir).unwrap();
-        let html = call(&handler, "render_page", json!({ "path": "page.html" }));
-        assert!(html.unwrap_err().contains("requires the cdp feature"));
+        // With cdp the HTML page is captured by a real browser (see preview-cdp's live test).
+        #[cfg(not(feature = "cdp"))]
+        {
+            let html = call(&handler, "render_page", json!({ "path": "page.html" }));
+            assert!(html.unwrap_err().contains("requires the cdp feature"));
+        }
         let md = call(&handler, "render_page", json!({ "path": "notes.md" }));
         assert!(md.unwrap_err().contains("rendered as rich text"));
         std::fs::remove_dir_all(&dir).unwrap();

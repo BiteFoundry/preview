@@ -21,7 +21,8 @@ use bitefoundry_tui_mouse::{
     DragSelectionState, PaneDividerDrag, ScrollbarDrag, ScrollbarGeom, encode_osc52_with_tmux,
 };
 use bitefoundry_tui_preview::{
-    HtmlPreviewLayout, HtmlPreviewOutcome, HtmlPreviewState, ImagePreviewOutcome, ImagePreviewState,
+    HtmlPreviewLayout, HtmlPreviewOutcome, HtmlPreviewState, ImagePreviewOutcome,
+    ImagePreviewState, SourceKind,
 };
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -30,6 +31,8 @@ use preview_core::code_data::{self, Highlighter};
 use preview_core::{FileKind, OutlineItem, Source, io as pio, office, pdf};
 use ratatui::layout::{Position, Rect};
 
+#[cfg(feature = "cdp")]
+use super::web::{self, Chrome, WebView};
 use super::worker::Renderer;
 use crate::cli::{SourceOpts, TuiArgs};
 use crate::output;
@@ -65,6 +68,9 @@ pub struct App {
     text_scrollbar: ScrollbarDrag,
     divider: PaneDividerDrag,
     pub tree_width: u16,
+    /// `--mode pixel`: HTML tabs open as live pages.
+    #[cfg(feature = "cdp")]
+    prefer_web: bool,
 }
 
 /// Screen regions from the last frame, for mouse hit-testing.
@@ -95,9 +101,15 @@ pub struct Tab {
 
 pub enum Body {
     Html(Box<HtmlPreviewState>),
+    /// An HTML file as a live page in a local browser (`F6` from the rich view).
+    #[cfg(feature = "cdp")]
+    Web(Box<WebView>),
     Visual(Box<Visual>),
     Text(Box<TextView>),
-    Office { app: &'static str, text: String },
+    Office {
+        app: &'static str,
+        text: String,
+    },
     Message(String),
 }
 
@@ -184,6 +196,8 @@ impl App {
             text_scrollbar: ScrollbarDrag::new(),
             divider: PaneDividerDrag::new(),
             tree_width: 30,
+            #[cfg(feature = "cdp")]
+            prefer_web: args.mode == crate::cli::Mode::Pixel,
         })
     }
 
@@ -206,6 +220,8 @@ impl App {
                 v.state.protocol = caps.protocol;
             }
         }
+        #[cfg(feature = "cdp")]
+        self.auto_web();
     }
 
     pub fn open_stdin(&mut self, opts: &SourceOpts) -> Result<()> {
@@ -251,7 +267,7 @@ impl App {
         let bytes = pio::read_regular_bounded(&canonical, self.max_bytes, false)?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
         let title = name.clone().unwrap_or_else(|| path.display().to_string());
-        let mut source = Source::new(name, bytes, kind);
+        let mut source = Source::new(name, bytes, kind).with_path(canonical.clone());
         if let Some(dir) = canonical.parent() {
             source = source.with_base_dir(dir.to_path_buf());
         }
@@ -274,6 +290,8 @@ impl App {
         tab.id = self.next_id;
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        #[cfg(feature = "cdp")]
+        self.auto_web();
     }
 
     fn body(&mut self, source: Source, is_file: bool) -> Body {
@@ -347,6 +365,8 @@ impl App {
             self.selection.clear();
             self.active = index;
             self.reload(index, false);
+            #[cfg(feature = "cdp")]
+            self.auto_web();
         }
     }
 
@@ -374,10 +394,27 @@ impl App {
         if let Some(dir) = path.parent() {
             source = source.with_base_dir(dir.to_path_buf());
         }
-        let mut body = self.body(source, true);
+        let source = source.with_path(path);
+        // A live page reloads in place, keeping its browser.
+        #[cfg(feature = "cdp")]
+        let source = match &mut self.tabs[index].body {
+            Body::Web(web) => {
+                let _ = web.session.reload();
+                web.source = source;
+                None
+            }
+            _ => Some(source),
+        };
+        #[cfg(not(feature = "cdp"))]
+        let source = Some(source);
+        if let Some(source) = source {
+            let mut body = self.body(source, true);
+            let tab = &mut self.tabs[index];
+            carry_position(&tab.body, &mut body);
+            tab.body = body;
+        }
         let tab = &mut self.tabs[index];
-        carry_position(&tab.body, &mut body);
-        (tab.body, tab.stamp) = (body, before);
+        tab.stamp = before;
         tab.generation += 1;
         self.status = format!("reloaded {}", sanitize_terminal_inline(&tab.title));
         true
@@ -443,6 +480,10 @@ impl App {
     }
 
     pub fn handle_event(&mut self, event: Event) {
+        #[cfg(feature = "cdp")]
+        if self.web_event(&event) {
+            return;
+        }
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
@@ -603,6 +644,8 @@ impl App {
         };
         let path = tab.path.clone();
         match &mut tab.body {
+            #[cfg(feature = "cdp")]
+            Body::Html(_) if key.code == KeyCode::F(6) => self.toggle_web(),
             Body::Html(state) => {
                 let outcome = state.handle_key(key);
                 self.on_html(outcome, path.as_deref());
@@ -624,6 +667,8 @@ impl App {
                 self.office_handoff(app, path);
             }
             Body::Office { .. } | Body::Message(_) => {}
+            #[cfg(feature = "cdp")]
+            Body::Web(_) => {}
         }
     }
 
@@ -785,6 +830,8 @@ impl App {
                 self.on_image(outcome, path.as_deref());
             }
             Body::Text(_) | Body::Office { .. } | Body::Message(_) => {}
+            #[cfg(feature = "cdp")]
+            Body::Web(_) => {}
         }
     }
 
@@ -846,6 +893,175 @@ impl App {
             self.on_html(outcome, path.as_deref());
         }
     }
+}
+
+/// Live pages (`Body::Web`).
+impl App {
+    /// F6 can show an HTML tab as a live page: built with cdp, on a pixel terminal.
+    pub fn web_available(&self) -> bool {
+        cfg!(feature = "cdp") && !self.text_mode && self.caps.protocol.is_pixel()
+    }
+
+    /// A live page is on screen, so the event loop polls it for frames.
+    pub fn web_live(&self) -> bool {
+        #[cfg(feature = "cdp")]
+        if self.picker.is_none()
+            && let Some(Body::Web(_)) = self.tabs.get(self.active).map(|t| &t.body)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Pauses hidden live pages and collects the visible one's newest frame and errors; true when
+    /// the screen needs a redraw.
+    #[cfg(feature = "cdp")]
+    pub fn poll_web(&mut self) -> bool {
+        let mut dirty = false;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            let Body::Web(web) = &mut tab.body else {
+                continue;
+            };
+            web.set_paused(i != self.active || self.picker.is_some());
+            if !web.paused() {
+                let (fresh, error) = web.poll();
+                if let Some(err) = error {
+                    self.status = sanitize_terminal_inline(&err).into();
+                    dirty = true;
+                }
+                dirty |= fresh;
+            }
+        }
+        dirty
+    }
+
+    /// The live page on screen, unless a popup covers it.
+    #[cfg(feature = "cdp")]
+    pub fn active_web(&mut self) -> Option<&mut WebView> {
+        match &mut self.tabs.get_mut(self.active)?.body {
+            Body::Web(web) if self.picker.is_none() => Some(web),
+            _ => None,
+        }
+    }
+
+    /// With `--mode pixel`, the active HTML tab opens as a live page.
+    #[cfg(feature = "cdp")]
+    fn auto_web(&mut self) {
+        let rich_html = (self.tabs.get(self.active))
+            .is_some_and(|t| matches!(&t.body, Body::Html(state) if is_html(state)));
+        if self.prefer_web && self.web_available() && rich_html {
+            self.toggle_web();
+        }
+    }
+
+    /// `F6`: an HTML tab's rich view becomes a live page, and back. Markdown stays rich text.
+    #[cfg(feature = "cdp")]
+    fn toggle_web(&mut self) {
+        let index = self.active;
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let is_file = tab.path.is_some();
+        let source = match &tab.body {
+            Body::Web(web) => {
+                let source = web.source.clone();
+                self.tabs[index].body = self.body(source, is_file);
+                return;
+            }
+            Body::Html(state) if is_html(state) && self.web_available() => {
+                let bytes = state.raw_html().as_bytes().to_vec();
+                let mut source = Source::new(Some(tab.title.clone()), bytes, Some(FileKind::Html));
+                if let Some(path) = &tab.path {
+                    source = source.with_path(path.clone());
+                    source.base_dir = path.parent().map(Path::to_path_buf);
+                }
+                source
+            }
+            Body::Html(state) if is_html(state) => {
+                self.status = "the live page needs a Kitty, Sixel or iTerm2 terminal".into();
+                return;
+            }
+            _ => return,
+        };
+        match WebView::open(source, self.max_bytes) {
+            Ok(web) => self.tabs[index].body = Body::Web(Box::new(web)),
+            Err(err) => self.status = sanitize_terminal_inline(&format!("{err:#}")).into(),
+        }
+    }
+
+    /// Sends input to the visible live page; false when the viewer handles it as usual (popup
+    /// open, file browser focused, pointer outside the page).
+    #[cfg(feature = "cdp")]
+    fn web_event(&mut self, event: &Event) -> bool {
+        let (content, cell_px) = (self.hits.content, self.caps.cell_px);
+        let (tree_focus, dividing) = (self.tree_focus, self.divider.is_dragging());
+        let Some(web) = self.active_web() else {
+            return false;
+        };
+        match event {
+            Event::Key(key) if !tree_focus => {
+                if key.kind != KeyEventKind::Release {
+                    match web::chrome_key(*key) {
+                        Some(action) => self.web_chrome(action),
+                        None => web.key(*key),
+                    }
+                }
+                true
+            }
+            Event::Paste(text) if !tree_focus => {
+                web.paste(text);
+                true
+            }
+            Event::Mouse(mouse)
+                if !dividing && content.contains(Position::new(mouse.column, mouse.row)) =>
+            {
+                web.mouse(*mouse, content, cell_px);
+                if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                    self.tree_focus = false;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "cdp")]
+    fn web_chrome(&mut self, action: Chrome) {
+        self.status.clear();
+        match action {
+            Chrome::RichView => self.toggle_web(),
+            Chrome::Quit => self.quit = true,
+            Chrome::CloseTab => self.close_tab(),
+            Chrome::NextTab => self.cycle_tab(1),
+            Chrome::PrevTab => self.cycle_tab(self.tabs.len().saturating_sub(1)),
+            Chrome::Tab(i) => self.activate(i),
+            Chrome::OpenFiles => (self.show_tree, self.tree_focus) = (true, true),
+            Chrome::ToggleFiles => {
+                self.show_tree = !self.show_tree;
+                self.tree_focus = self.show_tree;
+            }
+            Chrome::Theme => {
+                self.picker = Some(ThemePickerState::new(self.catalog.clone(), &self.theme_id));
+            }
+            // stdin has no file to re-read: the page reloads its own text.
+            Chrome::Reload => {
+                if !self.reload(self.active, true)
+                    && let Some(web) = self.active_web()
+                {
+                    let _ = web.session.reload();
+                }
+            }
+            Chrome::Browser => {
+                let path = self.tabs.get(self.active).and_then(|t| t.path.clone());
+                self.open_local(path.as_deref());
+            }
+        }
+    }
+}
+
+/// Whether a rich view shows HTML (not Markdown).
+pub fn is_html(state: &HtmlPreviewState) -> bool {
+    state.session.source_kind() == SourceKind::Html
 }
 
 impl Body {

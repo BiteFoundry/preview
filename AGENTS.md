@@ -5,14 +5,21 @@ Guidelines for humans and coding agents working in `BiteFoundry/preview`.
 ## Architecture
 
 ```text
-preview-core  <--  preview-cli (binary `preview`)
+preview-core  <--  preview-cdp  <--  preview-cli (binary `preview`)
+     ^                                    |
+     '------------------------------------'
 ```
 
 - `crates/preview-core`: format sniffing, bounded file/stdin reads, PDF (hayro), SVG/raster,
   HTML/Markdown, code/data, Office detection and app handoff. No terminal, async or server code.
+- `crates/preview-cdp`: live HTML pages and HTML page capture in a local headless Edge/Chrome
+  over the DevTools pipe (no debugging port), with documents served from a scoped 127.0.0.1
+  server. Pipe transport and Windows launch adapted from MIT `graiz/KittyBrowser` v0.4.0. No
+  terminal or async code.
 - `crates/preview-cli`: CLI subcommands, the TUI (feature `tui`), the stdio MCP server
-  (feature `mcp`), HTML page scripts (feature `html-js`) and inline SVG/canvas graphics in the
-  HTML view (feature `svg-graphics`). All four features are on by default.
+  (feature `mcp`), HTML page scripts (feature `html-js`), inline SVG/canvas graphics in the
+  HTML view (feature `svg-graphics`) and the browser-backed HTML view and capture (feature
+  `cdp`: TUI `F6`, `render`/`cat`, MCP `render_page`). All five features are on by default.
 
 ## Local verification (run before committing)
 
@@ -35,17 +42,31 @@ Dependency boundaries (expect no output):
 ```sh
 cargo tree -p preview-core --prefix none | grep -E '^(crossterm|ratatui|tokio|rusqlite|axum|rquickjs|onig) '
 cargo tree -p preview-cli --no-default-features --prefix none | grep -E '^(ratatui|tokio|bitefoundry-mcp|bitefoundry-tui-preview|bitefoundry-theme|bitefoundry-tui-chrome|bitefoundry-tui-mouse|open|reqwest) '
+cargo tree -p preview-cdp --prefix none | grep -E '^(tokio|ratatui|crossterm) '
+```
+
+Live browser check (needs Edge or Chrome, or `PREVIEW_BROWSER`):
+
+```sh
+cargo test -p preview-cdp --test live_cdp -- --ignored --nocapture
 ```
 
 ## Repo hygiene rules
 
-- **Toolchain**: pinned by `rust-toolchain.toml`. Both crates are `#![forbid(unsafe_code)]`.
+- **Toolchain**: pinned by `rust-toolchain.toml`. `preview-core` and `preview-cli` are
+  `#![forbid(unsafe_code)]`. `preview-cdp` is `#![deny(unsafe_code)]` with `unsafe` only in
+  `spawn_unix.rs`/`spawn_windows.rs` (pipe handles, process group / Job Object), and never
+  depends on `tokio`.
 - **Read-only**: the TUI and MCP server never create or modify files. The only write is
-  `preview render --out <new-path>`, which refuses existing paths.
+  `preview render --out <new-path>`, which refuses existing paths. In CDP mode the browser runs
+  with an isolated temporary profile that is removed when it closes.
+- **Browser network**: TUI and CLI HTML may load public and local resources; MCP `render_page`
+  is offline (only the document's folder through the scoped server; no `file://`, no network).
 - **Secrets**: no passwords in argv (`--password-env` or the TUI prompt only); never log
   passwords or raw MCP arguments.
-- **Features**: `html-js` (`bitefoundry-tui-preview/html-js`) and `svg-graphics`
-  (`bitefoundry-tui-preview/html-graphics`) are on by default; keep `bitefoundry-html/serve` off.
+- **Features**: `html-js` (`bitefoundry-tui-preview/html-js`), `svg-graphics`
+  (`bitefoundry-tui-preview/html-graphics`) and `cdp` (`preview-cdp`) are on by default; keep
+  `bitefoundry-html/serve` off.
   Do not bundle CJK fonts; PDFs fall back to installed ones.
 - **Shared crates**: check `BiteFoundry/bitefoundry-kit` before writing a runtime, TUI, media or MCP
   helper.

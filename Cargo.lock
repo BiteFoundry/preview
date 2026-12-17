@@ -1891,6 +1891,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 
 [[package]]
+name = "preview-cdp"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bitefoundry-runtime",
+ "libc",
+ "png",
+ "preview-core",
+ "rand",
+ "serde_json",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "preview-cli"
 version = "0.2.0"
 dependencies = [
@@ -1905,6 +1921,7 @@ dependencies = [
  "bitefoundry-tui-preview",
  "clap",
  "crossterm",
+ "preview-cdp",
  "preview-core",
  "ratatui",
  "serde_json",
