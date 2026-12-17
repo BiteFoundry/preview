@@ -11,6 +11,7 @@ repository = "https://github.com/BiteFoundry/preview"
 
 [workspace.dependencies]
 anyhow = "1"
+bitefoundry-docx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.20.1", default-features = false, features = ["tui"] }
 bitefoundry-html = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.4", default-features = false }
 bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.4" }
 bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.4", default-features = false }
@@ -19,6 +20,8 @@ bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", ta
 bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.4" }
 bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.4" }
 bitefoundry-tui-preview = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.4", default-features = false }
+bitefoundry-pptx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.20.1", default-features = false, features = ["tui"] }
+bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.20.1", default-features = false, features = ["tui"] }
 preview-cdp = { path = "crates/preview-cdp" }
 preview-core = { path = "crates/preview-core", default-features = false }
 serde = { version = "1", features = ["derive"] }

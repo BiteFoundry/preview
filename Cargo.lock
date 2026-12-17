@@ -178,6 +178,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
+name = "bitefoundry-docx"
+version = "0.20.1"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.20.1#9b0f459ca06bd22b6778e684464000b346b0c7ab"
+dependencies = [
+ "bitefoundry-opc",
+ "bitefoundry-theme",
+ "quick-xml",
+ "ratatui",
+ "unicode-width",
+]
+
+[[package]]
 name = "bitefoundry-html"
 version = "0.15.4"
 source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.4#ef920f05ef3caecb5d4a75cd604efdf9fc355f29"
@@ -215,6 +227,27 @@ dependencies = [
  "image",
  "ratatui-core",
  "resvg",
+]
+
+[[package]]
+name = "bitefoundry-opc"
+version = "0.20.1"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.20.1#9b0f459ca06bd22b6778e684464000b346b0c7ab"
+dependencies = [
+ "quick-xml",
+ "zip",
+]
+
+[[package]]
+name = "bitefoundry-pptx"
+version = "0.20.1"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.20.1#9b0f459ca06bd22b6778e684464000b346b0c7ab"
+dependencies = [
+ "bitefoundry-opc",
+ "bitefoundry-theme",
+ "quick-xml",
+ "ratatui",
+ "unicode-width",
 ]
 
 [[package]]
@@ -280,6 +313,19 @@ dependencies = [
  "bitefoundry-theme",
  "bitefoundry-tui-chrome",
  "bitefoundry-tui-mouse",
+ "ratatui",
+ "unicode-width",
+]
+
+[[package]]
+name = "bitefoundry-xlsx"
+version = "0.20.1"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.20.1#9b0f459ca06bd22b6778e684464000b346b0c7ab"
+dependencies = [
+ "bitefoundry-opc",
+ "bitefoundry-theme",
+ "flate2",
+ "quick-xml",
  "ratatui",
  "unicode-width",
 ]
@@ -387,6 +433,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cfg_aliases"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+
+[[package]]
 name = "clap"
 version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -459,6 +511,15 @@ dependencies = [
  "rustversion",
  "ryu",
  "static_assertions",
+]
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
 ]
 
 [[package]]
@@ -1539,6 +1600,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1912,13 +1985,16 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bitefoundry-docx",
  "bitefoundry-mcp",
  "bitefoundry-media",
+ "bitefoundry-pptx",
  "bitefoundry-runtime",
  "bitefoundry-theme",
  "bitefoundry-tui-chrome",
  "bitefoundry-tui-mouse",
  "bitefoundry-tui-preview",
+ "bitefoundry-xlsx",
  "clap",
  "crossterm",
  "preview-cdp",
@@ -2906,6 +2982,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
+name = "typed-path"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
+
+[[package]]
 name = "unicase"
 version = "2.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3350,6 +3432,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "zerotrie"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3380,6 +3482,25 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "zip"
+version = "9.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
+dependencies = [
+ "constant_time_eq",
+ "crc32fast",
+ "flate2",
+ "getrandom 0.4.4",
+ "indexmap",
+ "libc",
+ "memchr",
+ "nix",
+ "typed-path",
+ "windows-sys 0.60.2",
+ "zeroize",
 ]
 
 [[package]]

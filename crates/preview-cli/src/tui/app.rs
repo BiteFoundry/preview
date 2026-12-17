@@ -107,8 +107,12 @@ pub enum Body {
     Visual(Box<Visual>),
     Text(Box<TextView>),
     Office {
-        app: &'static str,
+        /// The app `e` opens the file in: an Office Open XML file on disk only.
+        app: Option<&'static str>,
+        /// Shown when there is no view: why, and what to do instead.
         text: String,
+        #[cfg(feature = "office")]
+        view: Option<super::office::OfficeView>,
     },
     Message(String),
 }
@@ -226,6 +230,12 @@ impl App {
 
     pub fn open_stdin(&mut self, opts: &SourceOpts) -> Result<()> {
         let source = output::load_source(Path::new("-"), opts)?;
+        self.open_piped(source, opts.kind);
+        Ok(())
+    }
+
+    /// Opens piped input, which has no file behind it, in a tab.
+    pub fn open_piped(&mut self, source: Source, kind: Option<FileKind>) {
         let title = source.name.clone().unwrap_or_else(|| "stdin".into());
         let body = self.body(source, false);
         self.push(Tab {
@@ -233,11 +243,10 @@ impl App {
             generation: 0,
             title,
             path: None,
-            kind: opts.kind,
+            kind,
             stamp: None,
             body,
         });
-        Ok(())
     }
 
     /// Opens a file in a tab (re-activating an existing one) or a directory in the browser.
@@ -336,21 +345,46 @@ impl App {
                 }))
             }
             FileKind::Office => {
-                let app = source
-                    .name
-                    .as_deref()
-                    .and_then(office::office_app)
-                    .unwrap_or("docx");
-                let action = if is_file {
-                    format!("Press e or Enter to open it in the BiteFoundry {app} app.")
-                } else {
-                    format!("Save it to a file to open it in the BiteFoundry {app} app.")
+                let size = source.bytes.len();
+                let name = source.name.as_deref();
+                let office = |app, text| Body::Office {
+                    app,
+                    text,
+                    #[cfg(feature = "office")]
+                    view: None,
                 };
-                let text = format!(
-                    "Office document ({} bytes).\n\n{action}",
-                    source.bytes.len()
-                );
-                Body::Office { app, text }
+                if name.is_some_and(office::is_legacy_office) {
+                    return office(None, office::LEGACY_OFFICE_MESSAGE.into());
+                }
+                let Some(format) = name.and_then(office::office_app) else {
+                    return office(
+                        None,
+                        format!("Office document ({size} bytes) of unknown format."),
+                    );
+                };
+                let app = is_file.then_some(format);
+                let action = match app {
+                    Some(app) => {
+                        format!("Press e or Enter to open it in the BiteFoundry {app} app.")
+                    }
+                    None => {
+                        format!("Save it to a file to open it in the BiteFoundry {format} app.")
+                    }
+                };
+                #[cfg(feature = "office")]
+                let text = match super::office::OfficeView::open(format, source.bytes) {
+                    Ok(view) => {
+                        let (text, view) = (String::new(), Some(view));
+                        return Body::Office { app, text, view };
+                    }
+                    Err(err) => format!(
+                        "Cannot preview this {format} file: {}\n\n{action}",
+                        sanitize_terminal_text(&err)
+                    ),
+                };
+                #[cfg(not(feature = "office"))]
+                let text = format!("Office document ({size} bytes).\n\n{action}");
+                office(app, text)
             }
             FileKind::Binary => Body::Message("Binary file: nothing to preview.".into()),
             _ => match TextView::new(source, !self.tokens.is_light) {
@@ -501,6 +535,10 @@ impl App {
         let editing = match &body {
             Some(Body::Visual(v)) => v.jump.is_some() || v.toc.is_some(),
             Some(Body::Html(state)) => state.is_editing_input(),
+            #[cfg(feature = "office")]
+            Some(Body::Office {
+                view: Some(view), ..
+            }) => view.typing().is_some(),
             _ => false,
         };
         if editing && !self.tree_focus {
@@ -662,7 +700,20 @@ impl App {
                 self.on_image(outcome, path.as_deref());
             }
             Body::Text(view) => view.key(key, height),
-            Body::Office { app, .. } if matches!(key.code, KeyCode::Char('e') | KeyCode::Enter) => {
+            #[cfg(feature = "office")]
+            Body::Office {
+                app,
+                view: Some(view),
+                ..
+            } => match *app {
+                Some(app) if key.code == KeyCode::Char('e') && view.typing().is_none() => {
+                    self.office_handoff(app, path);
+                }
+                _ => view.key(key),
+            },
+            Body::Office { app: Some(app), .. }
+                if matches!(key.code, KeyCode::Char('e') | KeyCode::Enter) =>
+            {
                 let app = *app;
                 self.office_handoff(app, path);
             }
@@ -829,6 +880,10 @@ impl App {
                 }
                 self.on_image(outcome, path.as_deref());
             }
+            #[cfg(feature = "office")]
+            Body::Office {
+                view: Some(view), ..
+            } => view.mouse(pos, scroll),
             Body::Text(_) | Body::Office { .. } | Body::Message(_) => {}
             #[cfg(feature = "cdp")]
             Body::Web(_) => {}
@@ -846,6 +901,13 @@ impl App {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        #[cfg(feature = "office")]
+        if let Body::Office {
+            view: Some(view), ..
+        } = &mut tab.body
+        {
+            return view.drag(pos.x);
+        }
         if let Body::Html(state) = &mut tab.body {
             if state.scrollbar_drag.is_dragging() {
                 state.handle_scrollbar_drag(pos.y);
@@ -879,6 +941,10 @@ impl App {
                 return state.handle_scrollbar_release();
             }
             Body::Html(state) => usize::from(state.scroll_y()),
+            #[cfg(feature = "office")]
+            Body::Office {
+                view: Some(view), ..
+            } => return view.release(),
             body => match body.text_view() {
                 Some(view) => view.top,
                 None => return,

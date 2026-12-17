@@ -31,4 +31,5 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-git = [
     "https://github.com/BiteFoundry/bitefoundry-kit",
+    "https://github.com/BiteFoundry/bitefoundry-ooxml",
 ]

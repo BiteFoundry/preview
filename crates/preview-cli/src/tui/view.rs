@@ -73,6 +73,10 @@ pub fn draw(
             "No file open.\n\nCtrl+O or b: browse files   q: quit",
             &t,
         ),
+        #[cfg(feature = "office")]
+        Some(Body::Office {
+            view: Some(view), ..
+        }) => view.draw(frame, content, &t),
         Some(Body::Message(text) | Body::Office { text, .. }) => message(frame, content, text, &t),
         Some(Body::Html(state)) => {
             let ctx = HtmlRenderContext::new(&semantic)
@@ -348,9 +352,16 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
         Some(Body::Visual(v)) => v.text.as_ref().map(|(view, _)| &**view),
         _ => None,
     };
+    let open = |app: &Option<&str>| app.map(|app| format!("e open in {app}  "));
     let left = match body {
         _ if text.is_some_and(|view| view.search.typing) => {
             format!("/{}▏", text.map_or("", |view| view.search.query.as_str()))
+        }
+        #[cfg(feature = "office")]
+        Some(Body::Office {
+            view: Some(view), ..
+        }) if view.typing().is_some() => {
+            format!("/{}▏", view.typing().unwrap_or_default())
         }
         Some(Body::Visual(v)) if v.jump.is_some() => format!(
             "go to page: {}▏ (1-{})  Enter go  Esc cancel",
@@ -381,7 +392,19 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
         Some(Body::Visual(_)) => {
             "[ ] page  +/- zoom  p protocol  o open  r reload  b files  q quit".into()
         }
-        Some(Body::Office { app, .. }) => format!("e open in {app}  r reload  b files  q quit"),
+        #[cfg(feature = "office")]
+        Some(Body::Office {
+            app,
+            view: Some(view),
+            ..
+        }) => format!(
+            "{}{}  r reload  b files  q quit",
+            open(app).unwrap_or_default(),
+            view.hints()
+        ),
+        Some(Body::Office { app, .. }) => {
+            format!("{}r reload  b files  q quit", open(app).unwrap_or_default())
+        }
         #[cfg(feature = "cdp")]
         Some(Body::Web(_)) => format!(
             "F6 text  Alt+O browser  Ctrl+R reload  Ctrl+B files  Ctrl+Q quit  [{} · CDP]",
@@ -415,7 +438,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
     );
 }
 
-fn message(frame: &mut Frame, area: Rect, text: &str, t: &ThemeTokens) {
+pub(super) fn message(frame: &mut Frame, area: Rect, text: &str, t: &ThemeTokens) {
     let inner = Rect::new(
         area.x + 2,
         area.y + 1,
