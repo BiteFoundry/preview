@@ -22,8 +22,12 @@ fn source(name: &str, bytes: impl Into<Vec<u8>>) -> Source {
 
 fn temp_dir() -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let n = N.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("preview-core-{}-{n}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("preview-core-{}-{nanos}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
