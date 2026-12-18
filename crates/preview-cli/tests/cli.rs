@@ -240,7 +240,7 @@ fn cat_renders_data_formats() {
         &["cat", "-", "--as", "markdown"],
         "# 제목\n\n<img src=\"보고서표.png\">\n".as_bytes(),
     ));
-    assert!(md.contains("제목") && md.contains('🖼'), "{md}");
+    assert!(md.contains("제목") && md.contains("[img:"), "{md}");
 }
 
 #[test]
