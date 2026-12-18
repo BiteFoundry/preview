@@ -26,6 +26,10 @@ pub fn draw(
     pixels: &mut Vec<PixelLayerPlacement>,
 ) {
     let area = frame.area();
+    app.hits = Default::default();
+    if area.height <= 2 || area.width == 0 {
+        return;
+    }
     let t = app.tokens.clone();
     frame
         .buffer_mut()
@@ -122,7 +126,7 @@ pub fn draw(
         }
         // Pixels only: the draw loop streams the page's frames over `content`.
         #[cfg(feature = "cdp")]
-        Some(Body::Web(_)) => {}
+        Some(Body::Web(..)) => {}
     }
     draw_status(frame, status, app, &t);
     if let Some(picker) = &mut app.picker {
@@ -406,7 +410,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
             format!("{}r reload  b files  q quit", open(app).unwrap_or_default())
         }
         #[cfg(feature = "cdp")]
-        Some(Body::Web(_)) => format!(
+        Some(Body::Web(..)) => format!(
             "F6 text  Alt+O browser  Ctrl+R reload  Ctrl+B files  Ctrl+Q quit  [{} · CDP]",
             app.caps.protocol.label()
         ),

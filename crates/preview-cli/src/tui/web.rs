@@ -4,20 +4,19 @@
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use bitefoundry_media::{
-    CanvasBandGeom, KITTY_BAND_ID_BASE, KITTY_BAND_ROWS, SixelScratch, TerminalGraphicsCaps,
-    TerminalImageProtocol, compute_dirty_sixel_strips, emit_kitty_dirty_bands,
-    emit_sixel_strip_with_scratch, encode_iterm2_rgba, encode_kitty_band_rgba,
-    write_tmux_passthrough,
+    CanvasBandGeom, KittyImageIds, SixelScratch, TerminalGraphicsCaps, TerminalImageProtocol,
+    compute_dirty_sixel_strips, emit_kitty_dirty_bands_with_options, emit_sixel_strip_with_scratch,
+    encode_iterm2_rgba, write_tmux_passthrough,
 };
 use bitefoundry_tui_chrome::normalize_ime_key;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton as Button, MouseEvent, MouseEventKind,
 };
 use preview_cdp::{
-    CdpSession, KeyEventInput, KeyKind, MouseButton, MouseEventInput, MouseKind, NetworkPolicy,
-    Viewport,
+    CancelHandle, CdpSession, KeyEventInput, KeyKind, MouseButton, MouseEventInput, MouseKind,
+    NetworkPolicy, Viewport,
 };
 use preview_core::Source;
 use ratatui::layout::Rect;
@@ -31,6 +30,7 @@ const MULTI_CLICK: Duration = Duration::from_millis(500);
 
 pub struct WebView {
     pub session: CdpSession,
+    pub cancel: CancelHandle,
     /// The document, for the rich view (`F6`) and hot reload.
     pub source: Source,
     geom: Option<CanvasBandGeom>,
@@ -47,7 +47,7 @@ pub struct WebView {
 
 impl WebView {
     /// Starts the browser on `source`: a file from its canonical path, stdin as HTML text.
-    pub fn open(source: Source, max_bytes: u64) -> Result<Self> {
+    pub fn open(source: Source, max_bytes: u64, cancel: CancelHandle) -> Result<Self> {
         let viewport = Viewport {
             width: 1024,
             height: 768,
@@ -55,13 +55,21 @@ impl WebView {
         };
         let policy = NetworkPolicy::PublicAndLocal;
         let session = match (&source.path, &source.base_dir) {
-            (Some(path), Some(dir)) => {
-                CdpSession::open_file(path, dir, max_bytes, viewport, policy)?
+            (Some(path), Some(dir)) => CdpSession::open_file_cancellable(
+                path,
+                dir,
+                max_bytes,
+                viewport,
+                policy,
+                Some(&cancel),
+            )?,
+            _ => {
+                CdpSession::open_html_cancellable(&source.text(), viewport, policy, Some(&cancel))?
             }
-            _ => CdpSession::open_html(&source.text(), viewport, policy)?,
         };
         Ok(Self {
             session,
+            cancel,
             source,
             geom: None,
             frame: Vec::new(),
@@ -79,14 +87,17 @@ impl WebView {
     /// change repaints in full.
     pub fn prepare(&mut self, rect: Rect, caps: &TerminalGraphicsCaps) {
         let geom = band_geom(rect, caps);
+        if geom.cols == 0 || geom.rows == 0 {
+            self.release();
+            self.geom = None;
+            return;
+        }
         if self.geom == Some(geom) {
             return;
         }
         if self.geom.map(px_size) != Some(px_size(geom)) {
-            let (w, h) = px_size(geom);
-            // A failed resize shows up in `last_error`; frames of the old size are dropped.
-            let css = |px: u32| (px as f32 / SCALE) as u32;
-            let _ = self.session.resize(css(w), css(h));
+            let (w, h) = capture_size(geom);
+            let _ = self.session.resize(w, h);
             self.frame.clear();
         }
         (self.geom, self.prev_rgba) = (Some(geom), Vec::new());
@@ -95,6 +106,11 @@ impl WebView {
     /// Forgets what the terminal shows, so the next draw repaints everything.
     pub fn invalidate(&mut self) {
         self.prev_rgba.clear();
+    }
+
+    pub fn reset_frame(&mut self) {
+        self.frame.clear();
+        self.invalidate();
     }
 
     pub fn paused(&self) -> bool {
@@ -115,8 +131,8 @@ impl WebView {
     pub fn poll(&mut self) -> (bool, Option<String>) {
         self.flush_move(false);
         let fresh = match (self.session.take_latest_frame(), self.geom) {
-            (Some(frame), Some(geom)) if (frame.width, frame.height) == px_size(geom) => {
-                self.frame = frame.rgba;
+            (Some(frame), Some(geom)) if (frame.width, frame.height) == capture_size(geom) => {
+                self.frame = resample(frame, px_size(geom));
                 true
             }
             _ => false,
@@ -129,15 +145,16 @@ impl WebView {
         (fresh, error)
     }
 
-    /// Writes what changed since the last frame shown. Returns the Kitty band IDs in use.
+    /// Writes what changed since the last frame shown.
     pub fn emit(
         &mut self,
         out: &mut impl Write,
         protocol: TerminalImageProtocol,
         passthrough: bool,
-    ) -> Result<u32> {
+        ids: &mut KittyImageIds,
+    ) -> Result<()> {
         let Some(geom) = self.geom.filter(|_| !self.frame.is_empty()) else {
-            return Ok(0);
+            return Ok(());
         };
         let (cur, prev) = (&self.frame, &mut self.prev_rgba);
         match protocol {
@@ -155,11 +172,8 @@ impl WebView {
                     )?;
                 }
             }
-            TerminalImageProtocol::Kitty if passthrough => {
-                emit_kitty_bands_tmux(out, cur, prev, geom)?
-            }
             TerminalImageProtocol::Kitty => {
-                emit_kitty_dirty_bands(out, cur, prev, geom)?;
+                emit_kitty_dirty_bands_with_options(out, cur, prev, geom, ids)?;
             }
             TerminalImageProtocol::ITerm2 if cur != prev => {
                 let (w, h) = px_size(geom);
@@ -170,10 +184,7 @@ impl WebView {
             }
             _ => {}
         }
-        Ok(match protocol {
-            TerminalImageProtocol::Kitty => u32::from(geom.rows.div_ceil(KITTY_BAND_ROWS)),
-            _ => 0,
-        })
+        Ok(())
     }
 
     pub fn key(&mut self, key: KeyEvent) {
@@ -195,9 +206,35 @@ impl WebView {
         let _ = self.session.send_key(&input);
     }
 
-    pub fn mouse(&mut self, event: MouseEvent, rect: Rect, cell_px: (u16, u16)) {
+    pub fn canvas_rect(&self) -> Rect {
+        self.geom.map_or(Rect::ZERO, |g| {
+            Rect::new(g.origin_col, g.origin_row, g.cols, g.rows)
+        })
+    }
+
+    pub fn captured(&self) -> bool {
+        self.mouse.buttons != 0
+    }
+
+    pub fn release(&mut self) {
+        self.pending_move = None;
+        for (bit, b) in [(1, Button::Left), (2, Button::Right), (4, Button::Middle)] {
+            if self.mouse.buttons & bit != 0 {
+                self.mouse(MouseEvent {
+                    kind: MouseEventKind::Up(b),
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                });
+            }
+        }
+    }
+
+    pub fn mouse(&mut self, event: MouseEvent) {
+        let Some(geom) = self.geom else { return };
+        let rect = self.canvas_rect();
         let now = Instant::now();
-        let Some(input) = mouse_input(event, rect, cell_px, &mut self.mouse, now) else {
+        let Some(input) = mouse_input(event, rect, capture_size(geom), &mut self.mouse, now) else {
             return;
         };
         if input.kind == MouseKind::Move {
@@ -220,11 +257,12 @@ impl WebView {
     }
 }
 
-/// The canvas inside `rect`. Sixel without exact cell metrics leaves the last row free so its
-/// 6-pixel bands cannot spill onto the status line.
+/// Sixel cannot scale at the terminal and needs complete six-pixel strips.
 pub fn band_geom(rect: Rect, caps: &TerminalGraphicsCaps) -> CanvasBandGeom {
-    let spare = u16::from(caps.protocol == TerminalImageProtocol::Sixel && !caps.cell_px_exact);
-    let (cols, rows) = (rect.width.max(1), rect.height.saturating_sub(spare).max(1));
+    if caps.protocol == TerminalImageProtocol::Sixel {
+        return caps.sixel_canvas(rect);
+    }
+    let (cols, rows) = (rect.width, rect.height);
     CanvasBandGeom {
         origin_col: rect.x,
         origin_row: rect.y,
@@ -239,50 +277,28 @@ fn px_size(geom: CanvasBandGeom) -> (u32, u32) {
     (geom.px_w, u32::from(geom.rows) * u32::from(geom.cell_h))
 }
 
-/// Kitty bands through tmux: each placed with its own cursor move and each chunk wrapped on its
-/// own. Deletes only by ID elsewhere, never the global `d=A` that would clear other panes.
-fn emit_kitty_bands_tmux(
-    out: &mut impl Write,
-    cur: &[u8],
-    prev: &mut Vec<u8>,
-    geom: CanvasBandGeom,
-) -> Result<()> {
-    let (px_w, px_h) = px_size(geom);
-    ensure!(
-        cur.len() == px_w as usize * px_h as usize * 4,
-        "RGBA frame of {} bytes does not match {geom:?}",
-        cur.len()
-    );
-    let row_bytes = cur.len() / usize::from(geom.rows);
-    let all = prev.len() != cur.len();
-    let starts = (0..geom.rows).step_by(usize::from(KITTY_BAND_ROWS));
-    for (band, row0) in starts.enumerate() {
-        let rows = KITTY_BAND_ROWS.min(geom.rows - row0);
-        let span = usize::from(row0) * row_bytes..usize::from(row0 + rows) * row_bytes;
-        if !all && cur[span.clone()] == prev[span.clone()] {
-            continue;
-        }
-        let band_h = u32::from(rows) * u32::from(geom.cell_h);
-        let id = KITTY_BAND_ID_BASE + band as u32;
-        let image = encode_kitty_band_rgba(&cur[span.clone()], px_w, band_h, geom.cols, rows, id)?;
-        write!(
-            out,
-            "\x1b[{};{}H",
-            geom.origin_row + row0 + 1,
-            geom.origin_col + 1
-        )?;
-        for chunk in image.split_inclusive("\x1b\\") {
-            write_tmux_passthrough(out, chunk.as_bytes(), true)?;
-        }
-        if !all {
-            prev[span.clone()].copy_from_slice(&cur[span]);
+fn capture_size(geom: CanvasBandGeom) -> (u32, u32) {
+    let (w, h) = px_size(geom);
+    let scale = (preview_cdp::MAX_FRAME_WIDTH as f64 / w as f64)
+        .min(preview_cdp::MAX_FRAME_HEIGHT as f64 / h as f64)
+        .min(1.0);
+    let fit = |n: u32| ((n as f64 * scale).round() as u32).max(1);
+    (fit(w), fit(h))
+}
+
+fn resample(frame: preview_cdp::RenderedFrame, (w, h): (u32, u32)) -> Vec<u8> {
+    if (w, h) == (frame.width, frame.height) {
+        return frame.rgba;
+    }
+    let mut pixels = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h {
+        let row = (y * frame.height / h) * frame.width;
+        for x in 0..w {
+            let offset = (row + x * frame.width / w) as usize * 4;
+            pixels.extend_from_slice(&frame.rgba[offset..offset + 4]);
         }
     }
-    if all {
-        prev.clear();
-        prev.extend_from_slice(cur);
-    }
-    Ok(())
+    pixels
 }
 
 /// Keys the viewer keeps while the page has the keyboard.
@@ -425,24 +441,33 @@ pub struct MouseState {
 /// The browser mouse event at the CSS-pixel center of the cell under the pointer; `None`
 /// outside `rect`.
 pub fn mouse_input(
-    event: MouseEvent,
+    mut event: MouseEvent,
     rect: Rect,
-    (cell_w, cell_h): (u16, u16),
+    (width, height): (u32, u32),
     state: &mut MouseState,
     now: Instant,
 ) -> Option<MouseEventInput> {
+    if rect.is_empty() {
+        return None;
+    }
+    if state.buttons != 0 && matches!(event.kind, MouseEventKind::Up(_)) {
+        event.column = event.column.clamp(rect.x, rect.right() - 1);
+        event.row = event.row.clamp(rect.y, rect.bottom() - 1);
+    }
+    let cell_w = f64::from(width) / f64::from(rect.width);
+    let cell_h = f64::from(height) / f64::from(rect.height);
     let col = event
         .column
         .checked_sub(rect.x)
         .filter(|c| *c < rect.width)?;
     let row = event.row.checked_sub(rect.y).filter(|r| *r < rect.height)?;
-    let css = |cell: u16, size: u16| (f64::from(cell) + 0.5) * f64::from(size) / f64::from(SCALE);
+    let css = |cell: u16, size: f64| (f64::from(cell) + 0.5) * size / f64::from(SCALE);
     let button = |b| match b {
         Button::Left => (MouseButton::Left, 1),
         Button::Right => (MouseButton::Right, 2),
         Button::Middle => (MouseButton::Middle, 4),
     };
-    let step = 3.0 * f64::from(cell_h) / f64::from(SCALE);
+    let step = 3.0 * cell_h / f64::from(SCALE);
     let kind = match event.kind {
         MouseEventKind::Down(b) => {
             let (b, bit) = button(b);
@@ -565,29 +590,29 @@ mod tests {
         };
         let t0 = Instant::now();
         let down = at(MouseEventKind::Down(Button::Left), 12, 3);
-        let first = mouse_input(down, rect, (8, 16), &mut state, t0).unwrap();
+        let first = mouse_input(down, rect, (320, 320), &mut state, t0).unwrap();
         assert_eq!(
             (first.x, first.y, first.buttons, first.click_count),
             (20.0, 24.0, 1, 1)
         );
-        let up = at(MouseEventKind::Up(Button::Left), 12, 3);
+        let up = at(MouseEventKind::Up(Button::Left), 99, 0);
         assert_eq!(
-            mouse_input(up, rect, (8, 16), &mut state, t0)
+            mouse_input(up, rect, (320, 320), &mut state, t0)
                 .unwrap()
                 .buttons,
             0
         );
         let soon = t0 + Duration::from_millis(100);
-        let second = mouse_input(down, rect, (8, 16), &mut state, soon).unwrap();
+        let second = mouse_input(down, rect, (320, 320), &mut state, soon).unwrap();
         assert_eq!(second.click_count, 2);
         let wheel = at(MouseEventKind::ScrollDown, 12, 3);
-        let wheel = mouse_input(wheel, rect, (8, 16), &mut state, soon).unwrap();
+        let wheel = mouse_input(wheel, rect, (320, 320), &mut state, soon).unwrap();
         assert_eq!(wheel.kind, MouseKind::Wheel { dx: 0.0, dy: 48.0 });
         assert!(
             mouse_input(
                 at(MouseEventKind::Moved, 9, 3),
                 rect,
-                (8, 16),
+                (320, 320),
                 &mut state,
                 soon
             )
@@ -596,19 +621,46 @@ mod tests {
     }
 
     #[test]
-    fn canvas_fills_the_content_area_except_the_last_row_for_inexact_sixel() {
+    fn canvas_aligns_sixel_and_clamps_capture_independently() {
         let rect = Rect::new(31, 1, 49, 22);
         let caps = |protocol, cell_px_exact| TerminalGraphicsCaps {
             protocol,
             cell_px: (9, 18),
             cell_px_exact,
         };
+        let wide = band_geom(
+            Rect::new(0, 1, 260, 18),
+            &TerminalGraphicsCaps {
+                protocol: TerminalImageProtocol::Sixel,
+                cell_px: (16, 24),
+                cell_px_exact: true,
+            },
+        );
+        assert_eq!(px_size(wide), (4160, 432));
+        assert_eq!(capture_size(wide), (4096, 425));
+        assert_eq!(
+            band_geom(
+                Rect::new(0, 1, 70, 2),
+                &caps(TerminalImageProtocol::Sixel, false)
+            )
+            .rows,
+            0
+        );
+        let frame = preview_cdp::RenderedFrame {
+            width: 2,
+            height: 1,
+            rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        assert_eq!(
+            resample(frame, (3, 1)),
+            [1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
         let sixel = band_geom(rect, &caps(TerminalImageProtocol::Sixel, false));
         assert_eq!(
             (sixel.origin_col, sixel.origin_row, sixel.cols, sixel.rows),
             (31, 1, 49, 21)
         );
-        assert_eq!((sixel.px_w, px_size(sixel).1), (49 * 9, 21 * 18));
+        assert_eq!((sixel.px_w, px_size(sixel).1), (49 * 8, 21 * 16));
         assert_eq!(
             band_geom(rect, &caps(TerminalImageProtocol::Sixel, true)).rows,
             22
@@ -629,29 +681,25 @@ mod tests {
             px_w: 4,
             cell_h: 2,
         };
+        let mut ids = KittyImageIds::new(true);
+        let id = |i| format!("i={}", KittyImageIds::new(true).band_id(i));
         let mut frame = vec![255u8; 4 * 10 * 4];
         let (mut prev, mut out) = (Vec::new(), Vec::new());
-        emit_kitty_bands_tmux(&mut out, &frame, &mut prev, geom).unwrap();
+        emit_kitty_dirty_bands_with_options(&mut out, &frame, &mut prev, geom, &mut ids).unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(
-            text.contains("i=4300") && text.contains("i=4301"),
-            "{text:?}"
-        );
+        assert!(text.contains(&id(0)) && text.contains(&id(1)), "{text:?}");
         assert!(
             text.contains("\x1bPtmux;") && !text.contains("d=A"),
             "{text:?}"
         );
 
         let mut out = Vec::new();
-        emit_kitty_bands_tmux(&mut out, &frame, &mut prev, geom).unwrap();
+        emit_kitty_dirty_bands_with_options(&mut out, &frame, &mut prev, geom, &mut ids).unwrap();
         assert!(out.is_empty());
         frame[4 * 9 * 4] = 0; // the last pixel row, in the second band
-        emit_kitty_bands_tmux(&mut out, &frame, &mut prev, geom).unwrap();
+        emit_kitty_dirty_bands_with_options(&mut out, &frame, &mut prev, geom, &mut ids).unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(
-            text.contains("i=4301") && !text.contains("i=4300"),
-            "{text:?}"
-        );
+        assert!(text.contains(&id(1)) && !text.contains(&id(0)), "{text:?}");
         assert_eq!(prev, frame);
     }
 
@@ -670,7 +718,7 @@ mod tests {
         let source = Source::new(None, Vec::new(), Some(preview_core::FileKind::Html))
             .with_base_dir(path.parent().unwrap().to_path_buf())
             .with_path(path);
-        let mut web = WebView::open(source, 1 << 20).unwrap();
+        let mut web = WebView::open(source, 1 << 20, CancelHandle::new()).unwrap();
         let caps = TerminalGraphicsCaps {
             protocol: TerminalImageProtocol::Kitty,
             cell_px: (8, 16),
@@ -684,20 +732,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let mut out = Vec::new();
-        assert_eq!(
-            web.emit(&mut out, TerminalImageProtocol::Kitty, false)
-                .unwrap(),
-            3
-        );
+        let mut ids = KittyImageIds::new(false);
+        web.emit(&mut out, TerminalImageProtocol::Kitty, false, &mut ids)
+            .unwrap();
         let kitty = String::from_utf8(out).unwrap();
-        assert!(kitty.contains("i=4300") && kitty.contains("i=4302"));
+        for i in 0..3 {
+            assert!(kitty.contains(&format!("i={}", ids.band_id(i))));
+        }
         let mut again = Vec::new();
-        web.emit(&mut again, TerminalImageProtocol::Kitty, false)
+        web.emit(&mut again, TerminalImageProtocol::Kitty, false, &mut ids)
             .unwrap();
         assert!(again.is_empty(), "an unchanged frame is not sent again");
         web.invalidate();
         let mut sixel = Vec::new();
-        web.emit(&mut sixel, TerminalImageProtocol::Sixel, false)
+        web.emit(&mut sixel, TerminalImageProtocol::Sixel, false, &mut ids)
             .unwrap();
         assert!(sixel.windows(2).any(|w| w == b"\x1bP"));
         drop(web);
