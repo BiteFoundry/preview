@@ -53,7 +53,8 @@ pub struct App {
     pub quit: bool,
     pub caps: TerminalGraphicsCaps,
     pub passthrough: bool,
-    text_mode: bool,
+    pub text_mode: bool,
+    pub redraw: bool,
     pub tokens: ThemeTokens,
     theme_id: String,
     catalog: ThemeCatalog,
@@ -82,7 +83,8 @@ pub struct App {
 /// Screen regions from the last frame, for mouse hit-testing.
 #[derive(Default)]
 pub struct Hits {
-    pub tabs: Vec<Rect>,
+    pub tabs: Vec<(usize, Rect)>,
+    pub outline: Option<(Rect, usize)>,
     pub tree: Rect,
     pub content: Rect,
     /// Text pane of a text view (without the line numbers) and its scrollbar.
@@ -163,6 +165,8 @@ pub struct TextView {
     pub top: usize,
     pub left: usize,
     pub wrap: bool,
+    width: usize,
+    starts: Vec<usize>,
     pretty: bool,
     pub search: Search,
 }
@@ -205,7 +209,8 @@ impl App {
             quit: false,
             caps: TerminalGraphicsCaps::default(),
             passthrough: false,
-            text_mode: true,
+            text_mode: args.text_ui || args.mode == crate::cli::Mode::Text,
+            redraw: false,
             tokens: midnight_dark(),
             theme_id: "midnight-dark".into(),
             catalog: ThemeCatalog::default(),
@@ -277,6 +282,23 @@ impl App {
         });
     }
 
+    // Graphics are enabled after the initial tabs are built, so only tab zero auto-opens.
+    pub fn open_initial(&mut self, paths: &[PathBuf], kind: Option<FileKind>) {
+        for path in paths {
+            self.open_path(path, kind);
+        }
+        self.active = 0;
+        if paths.len() == 1
+            && let Some(dir) = self
+                .tabs
+                .first()
+                .and_then(|t| t.path.as_deref())
+                .and_then(Path::parent)
+        {
+            self.tree = Tree::new(dir.to_owned());
+        }
+    }
+
     /// Opens a file in a tab (re-activating an existing one) or a directory in the browser.
     pub fn open_path(&mut self, path: &Path, kind: Option<FileKind>) {
         if let Err(err) = self.try_open(path, kind) {
@@ -336,6 +358,9 @@ impl App {
     }
 
     fn body(&mut self, source: Source, is_file: bool) -> Body {
+        if source.bytes.is_empty() {
+            return Body::Message("Empty file: nothing to preview.".into());
+        }
         let title = source.name.clone().unwrap_or_else(|| "stdin".into());
         match source.kind {
             FileKind::Html | FileKind::Markdown => {
@@ -364,7 +389,7 @@ impl App {
                 .with_open_hint(is_file)
                 .with_save_hint(false);
                 self.next_id += 1;
-                Body::Visual(Box::new(Visual {
+                let mut v = Box::new(Visual {
                     id: self.next_id,
                     source,
                     state,
@@ -374,7 +399,14 @@ impl App {
                     text: None,
                     jump: None,
                     toc: None,
-                }))
+                });
+                if self.text_mode
+                    && v.is_pdf()
+                    && let Err(err) = v.extract(&self.password, !self.tokens.is_light)
+                {
+                    return Body::Message(format!("Cannot extract PDF text: {err:#}"));
+                }
+                Body::Visual(v)
             }
             FileKind::Office => {
                 let size = source.bytes.len();
@@ -394,6 +426,9 @@ impl App {
                         format!("Office document ({size} bytes) of unknown format."),
                     );
                 };
+                if office::is_ole2(&source.bytes) {
+                    return office(None,"OLE2 container. This may be an encrypted Office document or a legacy file.".into());
+                }
                 let app = is_file.then_some(format);
                 let action = match app {
                     Some(app) => {
@@ -404,16 +439,17 @@ impl App {
                     }
                 };
                 #[cfg(feature = "office")]
-                let text = match super::office::OfficeView::open(format, source.bytes) {
-                    Ok(view) => {
-                        let (text, view) = (String::new(), Some(view));
-                        return Body::Office { app, text, view };
-                    }
-                    Err(err) => format!(
-                        "Cannot preview this {format} file: {}\n\n{action}",
-                        sanitize_terminal_text(&err)
-                    ),
-                };
+                let text =
+                    match super::office::OfficeView::open(format, source.bytes, self.max_bytes) {
+                        Ok(view) => {
+                            let (text, view) = (String::new(), Some(view));
+                            return Body::Office { app, text, view };
+                        }
+                        Err(err) => format!(
+                            "Cannot preview this {format} file: {}\n\n{action}",
+                            sanitize_terminal_text(&err)
+                        ),
+                    };
                 #[cfg(not(feature = "office"))]
                 let text = format!("Office document ({size} bytes).\n\n{action}");
                 office(app, text)
@@ -513,7 +549,7 @@ impl App {
         self.cancel_web(index);
         let mut body = self.body(source, true);
         let tab = &mut self.tabs[index];
-        carry_position(&tab.body, &mut body);
+        carry_position(&tab.body, &mut body, &self.password, !self.tokens.is_light);
         tab.body = body;
         #[cfg(feature = "cdp")]
         {
@@ -767,6 +803,9 @@ impl App {
             }
             Body::Visual(v) => {
                 let dark = !self.tokens.is_light;
+                if text_mode && v.is_pdf() && key.code == KeyCode::F(6) {
+                    return;
+                }
                 if v.source.kind == FileKind::Pdf && v.pdf_key(key, height, &self.password, dark) {
                     return;
                 }
@@ -887,7 +926,7 @@ impl App {
             }
             return;
         }
-        if let Some(i) = self.hits.tabs.iter().position(|r| r.contains(pos)) {
+        if let Some(&(i, _)) = self.hits.tabs.iter().find(|(_, r)| r.contains(pos)) {
             return self.activate(i);
         }
         if scroll == 0 && self.hits.divider.contains(pos) {
@@ -917,6 +956,29 @@ impl App {
             return;
         };
         let path = tab.path.clone();
+        if let Body::Visual(v) = &mut tab.body
+            && let Some(selected) = v.toc
+        {
+            if scroll != 0 {
+                v.toc = Some(
+                    selected
+                        .saturating_add_signed(scroll)
+                        .min(v.outline.len().saturating_sub(1)),
+                );
+            } else if let Some((rect, top)) = self.hits.outline
+                && rect.contains(pos)
+            {
+                if let Some(page) = v
+                    .outline
+                    .get(top + usize::from(pos.y - rect.y))
+                    .and_then(|i| i.page)
+                {
+                    v.go(page - 1);
+                }
+                v.toc = None;
+            }
+            return;
+        }
         if let Some(view) = tab.body.text_view() {
             let bar = self.hits.text_scrollbar.filter(|g| g.track.contains(pos));
             match bar {
@@ -1216,7 +1278,7 @@ impl App {
                 if job.reload {
                     let mut new = self.body(web.source.clone(), web.source.path.is_some());
                     let tab = &mut self.tabs[index];
-                    carry_position(&tab.body, &mut new);
+                    carry_position(&tab.body, &mut new, &self.password, !self.tokens.is_light);
                     tab.body = new;
                     tab.stamp = job.stamp;
                     tab.generation += 1;
@@ -1357,7 +1419,9 @@ impl App {
             }
             Chrome::Browser => {
                 let path = self.tabs.get(self.active).and_then(|t| t.path.clone());
-                self.open_local(path.as_deref());
+                if path.is_some() {
+                    self.open_local(path.as_deref());
+                }
             }
         }
     }
@@ -1397,20 +1461,34 @@ impl Body {
 }
 
 /// Keeps the reader's place (page, zoom, scroll) across a hot reload.
-fn carry_position(old: &Body, new: &mut Body) {
+fn carry_position(old: &Body, new: &mut Body, password: &str, dark: bool) {
     match (old, new) {
-        (Body::Text(o), Body::Text(n)) => {
-            n.top = o.top.min(n.lines.len().saturating_sub(1));
-            (n.left, n.wrap) = (o.left, o.wrap);
-        }
+        (Body::Text(o), Body::Text(n)) => n.restore(o),
+        #[cfg(feature = "office")]
+        (Body::Office { view: Some(o), .. }, Body::Office { view: Some(n), .. }) => n.restore(o),
         (Body::Html(o), Body::Html(n)) => {
             n.set_mode(o.mode());
+            n.set_search_query(o.search_query());
             n.set_scroll_y(o.scroll_y());
         }
         (Body::Visual(o), Body::Visual(n)) => {
             let (count, title) = (n.state.count, n.state.title.clone());
             n.state
                 .set_current(o.state.index.min(count.saturating_sub(1)), count, title);
+            n.state.fit_mode = o.state.fit_mode;
+            if let Some((old, _)) = &o.text
+                && n.is_pdf()
+            {
+                if n.text.is_none()
+                    && let Err(err) = n.extract(password, dark)
+                {
+                    n.state
+                        .set_error(Some(format!("Cannot extract PDF text: {err:#}")));
+                }
+                if let Some((view, _)) = &mut n.text {
+                    view.restore(old);
+                }
+            }
             (
                 n.state.zoom_pct,
                 n.state.pan_x,
@@ -1448,6 +1526,7 @@ impl Visual {
         };
         let wanted = (self.id, page, dpi.to_bits());
         if self.png.as_ref().is_none_or(|(k, _)| *k != wanted) {
+            self.rendered = None;
             let png = match renderer.page(&self.source, wanted, self.state.count) {
                 None => return self.state.set_loading(true),
                 Some(Ok(r)) => {
@@ -1456,7 +1535,6 @@ impl Visual {
                 Some(Err(err)) => Err(err),
             };
             self.state.set_loading(false);
-            self.rendered = None;
             match png {
                 Ok(png) => {
                     self.png = Some((wanted, png));
@@ -1497,6 +1575,15 @@ impl Visual {
         }
     }
 
+    fn extract(&mut self, password: &str, dark: bool) -> Result<()> {
+        let (text, starts) = pdf_text(&self.source, password)?;
+        let source = Source::new(None, text.into_bytes(), Some(FileKind::Text));
+        let mut view = TextView::new(source, dark)?;
+        view.top = starts.get(self.state.index).copied().unwrap_or(0);
+        self.text = Some((Box::new(view), starts));
+        Ok(())
+    }
+
     /// PDF keys: `F6` pixels/text, `g` page jump, `O` outline, and the text view while shown.
     fn pdf_key(&mut self, key: KeyEvent, height: usize, password: &str, dark: bool) -> bool {
         if let Some(digits) = &mut self.jump {
@@ -1534,17 +1621,14 @@ impl Visual {
             return true;
         }
         match key.code {
-            KeyCode::F(6) if self.text.take().is_none() => match pdf_text(&self.source, password) {
-                Ok((text, starts)) => {
-                    let source = Source::new(None, text.into_bytes(), Some(FileKind::Text));
-                    if let Ok(mut view) = TextView::new(source, dark) {
-                        view.top = starts.get(self.state.index).copied().unwrap_or(0);
-                        self.text = Some((Box::new(view), starts));
-                    }
+            KeyCode::F(6) => {
+                if self.text.take().is_none()
+                    && let Err(err) = self.extract(password, dark)
+                {
+                    self.state
+                        .set_error(Some(format!("Cannot extract PDF text: {err:#}")));
                 }
-                Err(err) => self.state.set_error(Some(format!("{err:#}"))),
-            },
-            KeyCode::F(6) => {}
+            }
             KeyCode::Char('g') => self.jump = Some(String::new()),
             KeyCode::Char('O') if !self.outline.is_empty() => self.toc = Some(0),
             _ => match &mut self.text {
@@ -1564,8 +1648,10 @@ impl Visual {
         let (count, title) = (self.state.count, self.state.title.clone());
         self.state
             .set_current(page.min(count.saturating_sub(1)), count, title);
-        if let Some((view, starts)) = &mut self.text {
-            view.top = starts.get(self.state.index).copied().unwrap_or(view.top);
+        if let Some((view, starts)) = &mut self.text
+            && let Some(&line) = starts.get(self.state.index)
+        {
+            view.top = view.start(line);
         }
     }
 }
@@ -1606,11 +1692,83 @@ impl TextView {
             top: 0,
             left: 0,
             wrap: false,
+            width: 0,
+            starts: vec![],
             pretty: true,
             search: Search::default(),
         };
         view.rehighlight(dark);
         Ok(view)
+    }
+
+    pub fn is_json(&self) -> bool {
+        self.source.kind == FileKind::Json
+    }
+
+    fn restore(&mut self, old: &Self) {
+        if !old.pretty && self.is_json() {
+            self.key(KeyCode::Char('p').into(), 1);
+        }
+        self.left = old.left;
+        self.wrap = old.wrap;
+        self.reflow(old.width);
+        let (line, offset) = old.position();
+        self.top = (self.start(line) + offset).min(self.start(line + 1).saturating_sub(1));
+        self.search.query.clone_from(&old.search.query);
+        self.search.hits = code_data::search_lines(&self.lines, &self.search.query);
+        self.search.current = old
+            .search
+            .current
+            .min(self.search.hits.len().saturating_sub(1));
+    }
+
+    // Prefix sums map logical lines (including PDF headers) to display rows.
+    pub fn total(&self) -> usize {
+        self.starts.last().copied().unwrap_or(self.lines.len())
+    }
+    fn start(&self, line: usize) -> usize {
+        self.starts
+            .get(line)
+            .copied()
+            .unwrap_or(line.min(self.lines.len()))
+    }
+    pub fn position(&self) -> (usize, usize) {
+        if self.starts.is_empty() {
+            return (self.top, 0);
+        }
+        let line = self
+            .starts
+            .partition_point(|&r| r <= self.top)
+            .saturating_sub(1);
+        (line, self.top - self.start(line))
+    }
+    pub fn reflow(&mut self, width: usize) {
+        if self.width == width && self.wrap != self.starts.is_empty() {
+            return;
+        }
+        let (line, offset) = self.position();
+        self.width = width;
+        self.starts.clear();
+        if self.wrap {
+            self.starts.push(0);
+            for s in &self.lines {
+                self.starts
+                    .push(self.total() + super::view::row_count(s, width.max(1)));
+            }
+        }
+        self.top = (self.start(line) + offset).min(self.start(line + 1).saturating_sub(1));
+    }
+
+    fn show_match(&mut self, line: usize) {
+        self.top = self.start(line);
+        if self.wrap {
+            let text = self.lines[line].to_lowercase();
+            if let Some((i, c)) = text.match_indices(&self.search.query.to_lowercase()).next() {
+                let end = i + c.chars().next().map_or(0, char::len_utf8);
+                self.top += super::view::row_count(&text[..end], self.width.max(1)) - 1;
+                self.top = self.top.min(self.start(line + 1) - 1);
+            }
+        }
     }
 
     fn rehighlight(&mut self, dark: bool) {
@@ -1621,7 +1779,7 @@ impl TextView {
     }
 
     fn key(&mut self, key: KeyEvent, height: usize) {
-        let last = self.lines.len().saturating_sub(1);
+        let last = self.total().saturating_sub(1);
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => self.top = (self.top + 1).min(last),
             KeyCode::Up | KeyCode::Char('k') => self.top = self.top.saturating_sub(1),
@@ -1635,6 +1793,7 @@ impl TextView {
             KeyCode::Left | KeyCode::Char('h') => self.left = self.left.saturating_sub(4),
             KeyCode::Char('w') => {
                 self.wrap = !self.wrap;
+                self.reflow(self.width);
                 self.left = 0;
             }
             KeyCode::Char('/') => {
@@ -1650,6 +1809,8 @@ impl TextView {
                 if let Ok(lines) = code_data::source_lines(&self.source, self.pretty) {
                     self.lines = lines;
                     self.top = 0;
+                    self.starts.clear();
+                    self.reflow(self.width);
                     self.rehighlight(self.dark);
                     self.search.hits = code_data::search_lines(&self.lines, &self.search.query);
                 }
@@ -1672,10 +1833,10 @@ impl TextView {
                     .search
                     .hits
                     .iter()
-                    .position(|&l| l >= self.top)
+                    .position(|&l| self.start(l) >= self.top)
                     .unwrap_or(0);
                 if let Some(&line) = self.search.hits.get(self.search.current) {
-                    self.top = line;
+                    self.show_match(line);
                 }
             }
             _ => {}
@@ -1683,7 +1844,7 @@ impl TextView {
     }
 
     fn scroll(&mut self, rows: isize) {
-        self.top = (self.top.saturating_add_signed(rows)).min(self.lines.len().saturating_sub(1));
+        self.top = (self.top.saturating_add_signed(rows)).min(self.total().saturating_sub(1));
     }
 
     fn jump(&mut self, step: isize) {
@@ -1692,7 +1853,7 @@ impl TextView {
             return;
         }
         self.search.current = (self.search.current as isize + step).rem_euclid(n as isize) as usize;
-        self.top = self.search.hits[self.search.current];
+        self.show_match(self.search.hits[self.search.current]);
     }
 }
 
