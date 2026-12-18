@@ -79,17 +79,6 @@ pub fn run(args: TuiArgs) -> Result<()> {
     let text_mode = args.text_ui || args.mode == Mode::Text;
     let mut app = App::new(&args)?;
     let tty_input = io::stdin().is_terminal();
-    if args.paths.is_empty() {
-        if tty_input {
-            app.open_path(Path::new("."), None);
-        } else {
-            app.open_stdin(&args.source)?;
-        }
-    } else {
-        for path in &args.paths {
-            app.open_path(path, args.source.kind);
-        }
-    }
     // Probed once, before raw mode: a later OSC 11 reply would race with key input.
     let no_color = is_no_color_env();
     let brightness = if no_color {
@@ -98,6 +87,26 @@ pub fn run(args: TuiArgs) -> Result<()> {
         probe_terminal_brightness(DEFAULT_OSC11_TIMEOUT)
     };
 
+    // `<config>/preview-cli`, beside the shared `<config>/bitefoundry/themes`.
+    let catalog = match shared_themes_dir().and_then(|d| Some(d.parent()?.parent()?.to_owned())) {
+        Some(config) => discover_app_themes(&config.join("preview-cli")),
+        None => discover_themes(&[]),
+    };
+    let theme = if no_color {
+        "no-color"
+    } else {
+        resolve_auto_theme_id(brightness, "midnight-dark", "daylight-light")
+    };
+    app.set_theme_catalog(catalog, theme);
+    if args.paths.is_empty() {
+        if tty_input {
+            app.open_path(Path::new("."), None);
+        } else {
+            app.open_stdin(&args.source)?;
+        }
+    } else {
+        app.open_initial(&args.paths, args.source.kind);
+    }
     install_panic_hook();
     register_panic_cleanup(panic_cleanup);
     let mut guard = TerminalGuard::enter_with_options(TerminalOptions {
@@ -110,17 +119,6 @@ pub fn run(args: TuiArgs) -> Result<()> {
         probe_terminal_graphics_caps_cli_with_passthrough(args.protocol.preference())
     };
     *KITTY.lock().unwrap() = Some(KittyImageIds::new(passthrough));
-    // `<config>/preview-cli`, beside the shared `<config>/bitefoundry/themes`.
-    let catalog = match shared_themes_dir().and_then(|d| Some(d.parent()?.parent()?.to_owned())) {
-        Some(config) => discover_app_themes(&config.join("preview-cli")),
-        None => discover_themes(&[]),
-    };
-    let theme = if no_color {
-        "no-color"
-    } else {
-        resolve_auto_theme_id(brightness, "midnight-dark", "daylight-light")
-    };
-    app.set_theme_catalog(catalog, theme);
     app.set_graphics(caps, passthrough, text_mode);
     // Piped stdin is the document, so keys are read synchronously from the terminal instead.
     let events = if tty_input {
@@ -166,7 +164,7 @@ fn event_loop(
         if dirty && frame_at.is_none() {
             draw(terminal, app, &mut tracker, &mut web_shown)?;
             pacer.mark_rendered(now);
-            dirty = false;
+            dirty = std::mem::take(&mut app.redraw);
         }
         // Wake for the next frame, the file watch, a background render or a live page's next
         // frame, whichever is first.
@@ -571,6 +569,110 @@ mod tests {
     }
 
     #[test]
+    fn long_logical_line_uses_display_rows_for_navigation_and_search() {
+        let mut app = app();
+        let line = format!("{}needle", "a".repeat(77 * 53));
+        app.open_piped(
+            Source::new(None, line.into_bytes(), Some(FileKind::Text)),
+            None,
+        );
+        screen(&mut app);
+        type_text(&mut app, "w");
+        screen(&mut app);
+        let top = |app: &mut App| app.tabs[0].body.text_view().unwrap().top;
+        for (key, expected) in [
+            (KeyCode::Down, 1),
+            (KeyCode::PageDown, 19),
+            (KeyCode::Up, 18),
+            (KeyCode::PageUp, 0),
+        ] {
+            press(&mut app, key, KeyModifiers::NONE);
+            assert_eq!(top(&mut app), expected);
+        }
+        mouse(&mut app, MouseEventKind::ScrollDown, 4, 2);
+        assert_eq!(top(&mut app), 3);
+        press(&mut app, KeyCode::End, KeyModifiers::NONE);
+        assert_eq!(top(&mut app), 36);
+        assert!(screen(&mut app).contains("needle"));
+        assert!(app.hits.text_scrollbar.is_some());
+        type_text(&mut app, "/needle");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(top(&mut app), 53);
+        assert!(screen(&mut app).lines().nth(1).unwrap().contains("needle"));
+    }
+
+    #[test]
+    fn startup_and_scrolled_tabs_keep_real_indices_and_counter() {
+        let mut app = app();
+        let paths: Vec<_> = (0..10)
+            .map(|i| temp(&format!("test-very-long-name-{i}.txt"), b"Plain text"))
+            .collect();
+        app.open_initial(&paths[..1], None);
+        assert_eq!(
+            app.tree.dir,
+            std::fs::canonicalize(paths[0].parent().unwrap()).unwrap()
+        );
+        app.open_initial(&paths, None);
+        assert_eq!(app.active, 0);
+        assert!(!screen(&mut app).contains("p pretty"));
+        app.open_path(&paths[9], None);
+        app.status = "한글".repeat(60);
+        let text = screen(&mut app);
+        assert!(text.lines().last().unwrap().ends_with(" 10/10 "));
+        assert!(text.lines().next().unwrap().contains("10:test"));
+        let (i, r) = app.hits.tabs[0];
+        assert!(i > 0 && i < 9);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x, r.y);
+        assert_eq!(app.active, i);
+    }
+
+    #[test]
+    fn text_ui_pdf_outline_preempts_text_hits_and_preserves_position() {
+        let mut app =
+            App::new(&Cli::try_parse_from(["preview", "--text-ui"]).unwrap().tui).unwrap();
+        app.open_path(&temp("book.pdf", &book_pdf()), None);
+        let text = screen(&mut app);
+        assert!(
+            text.contains("Alpha") && !text.contains("F6 pixels"),
+            "{text}"
+        );
+        press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+        type_text(&mut app, "O");
+        if let Body::Visual(v) = &mut app.tabs[0].body {
+            v.outline.resize(65536, v.outline[1].clone());
+            v.toc = Some(65534);
+        }
+        assert!(screen(&mut app).contains("Outline"));
+        let (r, top) = app.hits.outline.unwrap();
+        assert!(top > 0);
+        mouse(&mut app, MouseEventKind::ScrollDown, r.x, r.y);
+        assert_eq!(app.tabs[0].body.text_view().unwrap().top, 0);
+        screen(&mut app);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x, r.y);
+        assert!(screen(&mut app).contains("Gamma"));
+        type_text(&mut app, "r");
+        assert!(screen(&mut app).contains("── page 3 ──"));
+        assert!(
+            matches!(&app.tabs[0].body,Body::Visual(v) if v.text.is_some() && v.state.index==2)
+        );
+    }
+
+    #[test]
+    fn reload_recomputes_search_without_losing_raw_json_mode() {
+        let path = temp("data.json", br#"{"key":1}"#);
+        let mut app = app();
+        app.open_path(&path, None);
+        type_text(&mut app, "pw/key");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        std::fs::write(&path, br#"{"key":2}"#).unwrap();
+        type_text(&mut app, "r");
+        let view = app.tabs[0].body.text_view().unwrap();
+        assert!(view.wrap);
+        assert_eq!(view.lines, [r#"{"key":2}"#]);
+        assert_eq!(view.search.hits, [0]);
+    }
+
+    #[test]
     fn pdf_tab_renders_in_background_and_jumps_by_number_outline_and_text() {
         let path = temp("book.pdf", &book_pdf());
         let mut app = app();
@@ -595,6 +697,12 @@ mod tests {
         assert!(!app.quit && screen(&mut app).contains("go to page: 2"));
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(page(&app).0, 1);
+        screen(&mut app);
+        assert_eq!(
+            page(&app),
+            (1, false, false),
+            "old page cannot remain while the next is loading"
+        );
         press(&mut app, KeyCode::Char('O'), KeyModifiers::SHIFT);
         let outline = screen(&mut app);
         assert!(
@@ -612,6 +720,10 @@ mod tests {
         );
         press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
         assert!(!page(&app).2);
+        type_text(&mut app, "+r");
+        assert!(
+            matches!(&app.tabs[0].body,Body::Visual(v) if !v.state.fit_mode && v.state.zoom_pct>100 && v.state.index==2)
+        );
     }
 
     #[test]
@@ -662,25 +774,30 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "office")]
     #[test]
-    fn unreadable_docx_says_why_and_hands_off_only_a_file() {
+    fn ole2_and_empty_files_never_offer_handoff() {
         let mut app = app();
-        app.open_path(&temp("locked.docx", OLE2), None);
-        let text = screen(&mut app);
-        assert!(text.contains("Cannot preview this docx file"), "{text}");
-        assert!(text.contains("e open in docx"), "{text}");
-        let piped = Source::new(Some("locked.docx".into()), OLE2.to_vec(), None);
-        app.open_piped(piped, None);
-        let text = screen(&mut app);
-        assert!(text.contains("Cannot preview this docx file"), "{text}");
-        assert!(!text.contains("e open"), "{text}");
-        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
-        assert!(
-            app.handoff.is_none() && app.status.is_empty(),
-            "{}",
-            app.status
-        );
+        app.open_path(&temp("empty.pdf", b""), Some(FileKind::Pdf));
+        assert!(screen(&mut app).contains("Empty file: nothing to preview."));
+        for piped in [false, true] {
+            if piped {
+                app.open_piped(
+                    Source::new(Some("locked.docx".into()), OLE2.to_vec(), None),
+                    None,
+                );
+            } else {
+                app.open_path(&temp("locked.docx", OLE2), None);
+            }
+            let text = screen(&mut app);
+            assert!(
+                text.contains("encrypted") && !text.contains("e open") && !text.contains("Save it"),
+                "{text}"
+            );
+            for key in [KeyCode::Char('e'), KeyCode::Enter] {
+                press(&mut app, key, KeyModifiers::NONE);
+                assert!(app.handoff.is_none() && app.status.is_empty());
+            }
+        }
     }
 
     #[cfg(feature = "office")]
@@ -716,13 +833,17 @@ mod tests {
         let text = screen(&mut app);
         assert!(text.contains("The quarterly needle"), "{text}");
         assert!(text.contains("/quarterly: 1/1"), "{text}");
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        screen(&mut app);
+        assert!(screen(&mut app).contains("The quarterly needle"));
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        assert!(app.handoff.is_some() || app.status.contains("npm i -g @bitefoundry/docx"));
         press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
         assert!(app.quit);
     }
 
     #[cfg(feature = "office")]
-    #[test]
-    fn xlsx_tab_shows_cells_and_switches_sheets() {
+    fn workbook() -> Vec<u8> {
         const NS: &str = r#"xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main""#;
         const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         const SHEET_CT: &str =
@@ -741,7 +862,7 @@ mod tests {
         );
         let sheet = |word: &str| {
             format!(
-                r#"<worksheet {NS}><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{word}</t></is></c><c r="B1"><v>42</v></c></row></sheetData></worksheet>"#
+                r#"<worksheet {NS}><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{word}</t></is></c><c r="B1"><v>42</v></c></row><row r="3"><c r="D3"><v>990</v></c></row><row r="80"><c r="A80"><v>1</v></c></row></sheetData></worksheet>"#
             )
         };
         let (one, two) = (sheet("apple"), sheet("banana"));
@@ -753,26 +874,52 @@ mod tests {
             ("xl/worksheets/sheet1.xml", one.as_bytes()),
             ("xl/worksheets/sheet2.xml", two.as_bytes()),
         ];
-        let bytes = bitefoundry_pptx::OpcPackage::create(&parts)
+        bitefoundry_pptx::OpcPackage::create(&parts)
             .unwrap()
             .to_zip_bytes()
-            .unwrap();
+            .unwrap()
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn xlsx_tab_shows_cells_and_switches_sheets() {
         let mut app = app();
-        app.open_path(&temp("book.xlsx", &bytes), None);
+        app.open_path(&temp("book.xlsx", &workbook()), None);
         let text = screen(&mut app);
         assert!(text.contains("apple") && text.contains("42"), "{text}");
         assert!(text.contains("[ ] sheet 1/2: Fruit"), "{text}");
+        mouse(&mut app, MouseEventKind::ScrollDown, 9, 5);
+        for _ in 0..2 {
+            assert!(
+                screen(&mut app)
+                    .lines()
+                    .nth(2)
+                    .unwrap()
+                    .starts_with("   4│")
+            );
+        }
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 21, 5);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert!(
+            screen(&mut app)
+                .lines()
+                .nth(2)
+                .unwrap()
+                .starts_with("   4│")
+        );
         press(&mut app, KeyCode::Char(']'), KeyModifiers::NONE);
         let text = screen(&mut app);
         assert!(text.contains("banana") && !text.contains("apple"), "{text}");
         assert!(text.contains("[ ] sheet 2/2: More"), "{text}");
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        screen(&mut app);
+        assert!(screen(&mut app).contains("banana"));
         press(&mut app, KeyCode::Char('['), KeyModifiers::NONE);
         assert!(screen(&mut app).contains("apple"));
     }
 
     #[cfg(feature = "office")]
-    #[test]
-    fn pptx_tab_lists_slides_with_their_text_and_notes() {
+    fn slides(note: &str, single: bool) -> Vec<u8> {
         use bitefoundry_pptx::{
             EditOptions, OpcConfig, PackagePatch, PptxDeck, PptxEdit, TextBody, TextParagraph,
             TextRun,
@@ -794,13 +941,20 @@ mod tests {
             cell("Cell one"),
             cell("Cell two"),
         );
+        let slide = if single {
+            let a = slide.find("<p:grpSp>").unwrap();
+            let b = slide.find("</p:spTree>").unwrap();
+            format!("{}{}", &slide[..a], &slide[b..])
+        } else {
+            slide
+        };
         let deck = PptxDeck::blank().unwrap();
         let mut patch = PackagePatch::default();
         patch.replace("ppt/slides/slide1.xml", slide);
         let bytes = deck.save_patched_to_bytes(&patch).unwrap();
         let deck = PptxDeck::from_bytes(bytes, OpcConfig::default()).unwrap();
         let run = TextRun {
-            text: "Speak slowly".into(),
+            text: note.into(),
             ..TextRun::default()
         };
         let paragraph = TextParagraph {
@@ -820,9 +974,39 @@ mod tests {
             },
         ];
         let (patch, _) = deck.apply_edits(&edits, &EditOptions::default()).unwrap();
-        let bytes = deck.save_patched_to_bytes(&patch).unwrap();
+        deck.save_patched_to_bytes(&patch).unwrap()
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn pptx_wraps_before_a_wide_final_grapheme_after_a_workbook() {
         let mut app = app();
-        app.open_path(&temp("deck.pptx", &bytes), None);
+        let mut term = ratatui::Terminal::new(TestBackend::new(60, 20)).unwrap();
+        app.open_path(&temp("first.xlsx", &workbook()), None);
+        term.draw(|frame| view::draw(frame, &mut app, &[], &mut vec![]))
+            .unwrap();
+        let prev = term.backend().buffer().clone();
+        assert_eq!(prev[(59, 4)].symbol(), "0");
+        app.open_path(
+            &temp(
+                "second.pptx",
+                &slides("발표자 메모: Q4 실적 하이라이트", true),
+            ),
+            None,
+        );
+        term.draw(|frame| view::draw(frame, &mut app, &[], &mut vec![]))
+            .unwrap();
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(59, 4)].symbol(), " ");
+        assert_eq!(buf[(30, 5)].symbol(), "트");
+        assert_ne!(buf[(0, 5)], prev[(0, 5)]);
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn pptx_tab_lists_slides_with_their_text_and_notes() {
+        let mut app = app();
+        app.open_path(&temp("deck.pptx", &slides("Speak slowly", false)), None);
         let text = screen(&mut app);
         for needle in [
             "Shape text",
@@ -838,7 +1022,9 @@ mod tests {
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         let text = screen(&mut app);
         assert!(
-            text.contains("slide 2/2") && !text.contains("Shape text"),
+            text.contains("slide 2/2")
+                && text.lines().nth(1).unwrap().starts_with("1 Shape text")
+                && text.matches("Shape text").count() == 1,
             "{text}"
         );
     }
@@ -1091,18 +1277,18 @@ mod tests {
     #[test]
     #[ignore = "requires local Edge/Chrome"]
     fn live_web_completion_divider_reload_and_manual_rich_round_trip() {
-        let mut app = app();
+        let mut app = App::new(
+            &Cli::try_parse_from(["preview", "--mode", "pixel"])
+                .unwrap()
+                .tui,
+        )
+        .unwrap();
         let path = temp("live.html", b"<html>one</html>");
-        app.set_graphics(
-            bitefoundry_media::TerminalGraphicsCaps {
-                protocol: bitefoundry_media::TerminalImageProtocol::Kitty,
-                cell_px: (8, 16),
-                cell_px_exact: true,
-            },
-            false,
-            false,
+        app.open_initial(
+            &[path.clone(), temp("second.html", b"<html>two</html>")],
+            None,
         );
-        app.open_path(&path, None);
+        assert!(app.jobs.is_empty() && app.active == 0);
         let Body::Html(rich) = &mut app.tabs[0].body else {
             panic!()
         };
@@ -1117,7 +1303,16 @@ mod tests {
             assert!(app.finish_web(req));
             assert!(app.web_live(), "{}", app.status);
         };
-        press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+        app.set_graphics(
+            bitefoundry_media::TerminalGraphicsCaps {
+                protocol: bitefoundry_media::TerminalImageProtocol::Kitty,
+                cell_px: (8, 16),
+                cell_px_exact: true,
+            },
+            false,
+            false,
+        );
+        assert_eq!(app.jobs.len(), 1);
         assert!(matches!(app.tabs[0].body, Body::Html(_)));
         complete(&mut app);
         app.show_tree = true;
@@ -1142,6 +1337,12 @@ mod tests {
         assert_eq!(rich.mode(), mode);
         assert_eq!(rich.scroll_y(), 3);
         assert!(rich.raw_html().contains("changed"));
+        app.open_piped(
+            Source::new(None, b"other".to_vec(), Some(FileKind::Text)),
+            None,
+        );
+        press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+        assert!(app.jobs.is_empty() && !app.web_live());
         std::fs::remove_file(path).unwrap();
     }
 

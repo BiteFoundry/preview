@@ -3,21 +3,23 @@
 
 use std::sync::Arc;
 
+use crate::office_text::{body_text, bounded_opc_config, shapes_text};
+use bitefoundry_docx::DocxDocument;
 use bitefoundry_docx::tui::{DocViewState, DocViewer};
-use bitefoundry_docx::{DocxDocument, OpcConfig};
+use bitefoundry_pptx::PptxDeck;
 use bitefoundry_pptx::tui::SlideDeckOutline;
-use bitefoundry_pptx::{GraphicFrameKind, PptxDeck, ShapeKind, ShapeNode, TextBody, TextRun};
 use bitefoundry_runtime::safe_text::sanitize_terminal_text;
 use bitefoundry_theme::ThemeTokens;
 use bitefoundry_tui_mouse::PaneDividerDrag;
-use bitefoundry_xlsx::tui::{GridState, SpreadsheetGrid};
+use bitefoundry_xlsx::tui::{GridHit, GridState, SpreadsheetGrid};
 use bitefoundry_xlsx::{SheetGridData, XlsxWorkbook};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
 use super::view::message;
 
@@ -50,7 +52,7 @@ pub struct Pptx {
     top: usize,
     slide_text: String,
     notes_text: String,
-    scroll: u16,
+    scroll: usize,
     outline_width: u16,
     divider: PaneDividerDrag,
     /// The view's area on the last draw, for the mouse.
@@ -59,8 +61,8 @@ pub struct Pptx {
 
 impl OfficeView {
     /// Parses a document for the view of its `app` (`docx`, `xlsx` or `pptx`).
-    pub fn open(app: &str, bytes: Arc<Vec<u8>>) -> Result<Self, String> {
-        let (bytes, config) = (Arc::unwrap_or_clone(bytes), OpcConfig::default());
+    pub fn open(app: &str, bytes: Arc<Vec<u8>>, max_bytes: u64) -> Result<Self, String> {
+        let (bytes, config) = (Arc::unwrap_or_clone(bytes), bounded_opc_config(max_bytes));
         Ok(match app {
             "docx" => Self::Docx(Box::new(Docx {
                 doc: DocxDocument::from_bytes(bytes, config).map_err(|e| format!("{e:#}"))?,
@@ -96,6 +98,26 @@ impl OfficeView {
                 Self::Pptx(Box::new(view))
             }
         })
+    }
+
+    pub fn restore(&mut self, old: &Self) {
+        match (self, old) {
+            (Self::Docx(n), Self::Docx(o)) => {
+                n.state.clone_from(&o.state);
+                n.search.clone_from(&o.search);
+            }
+            (Self::Xlsx(n), Self::Xlsx(o)) => {
+                n.load(o.sheet_idx.min(n.wb.sheet_names().len().saturating_sub(1)));
+                n.state.cursor = o.state.cursor;
+                n.move_by(0, 0);
+            }
+            (Self::Pptx(n), Self::Pptx(o)) => {
+                n.select(o.selected);
+                n.scroll = o.scroll;
+                n.outline_width = o.outline_width;
+            }
+            _ => {}
+        }
     }
 
     /// The DOCX search query being typed; it takes every key.
@@ -147,7 +169,20 @@ impl OfficeView {
         match self {
             Self::Docx(d) if scroll < 0 => d.state.scroll_up(scroll.unsigned_abs()),
             Self::Docx(d) => d.state.scroll_down(scroll.unsigned_abs()),
-            Self::Xlsx(x) => x.move_by(scroll as i32, 0),
+            Self::Xlsx(x) if scroll != 0 => {
+                let max = x.size().0.saturating_sub(x.state.last_viewport_rows) + 1;
+                x.state.set_follow_cursor(false);
+                x.state.top_row = x
+                    .state
+                    .top_row
+                    .saturating_add_signed(scroll as i32)
+                    .clamp(1, max);
+            }
+            Self::Xlsx(x) => {
+                if let Some(GridHit::Cell(coord)) = x.state.hit_test(pos.x, pos.y) {
+                    x.state.cursor = coord;
+                }
+            }
             Self::Pptx(p) => p.mouse(pos, scroll),
         }
     }
@@ -167,19 +202,19 @@ impl OfficeView {
         }
     }
 
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect, t: &ThemeTokens) {
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, t: &ThemeTokens) -> bool {
         match self {
             Self::Docx(d) => {
+                if let Some(query) = &d.search {
+                    d.state.search_query.clone_from(query);
+                }
                 frame.render_stateful_widget(
                     DocViewer::from_document(&d.doc, t),
                     area,
                     &mut d.state,
                 );
-                // The matches of a new query are known only after a draw.
-                if std::mem::take(&mut d.jump) && d.state.jump_to_next_match() {
-                    let viewer = DocViewer::from_document(&d.doc, t);
-                    frame.render_stateful_widget(viewer, area, &mut d.state);
-                }
+                // A burst can submit a query before its first frame indexed the matches.
+                return std::mem::take(&mut d.jump) && d.state.jump_to_next_match();
             }
             Self::Xlsx(x) => match &x.grid {
                 Ok(grid) => {
@@ -189,6 +224,7 @@ impl OfficeView {
             },
             Self::Pptx(p) => p.draw(frame, area, t),
         }
+        false
     }
 }
 
@@ -203,8 +239,12 @@ impl Docx {
                 KeyCode::Enter => {
                     let query = std::mem::take(query);
                     self.search = None;
-                    self.state.set_search_query(query);
-                    self.jump = true;
+                    if query == self.state.search_query {
+                        self.state.jump_to_next_match();
+                    } else {
+                        self.state.set_search_query(query);
+                        self.jump = true;
+                    }
                 }
                 KeyCode::Esc => {
                     self.search = None;
@@ -261,6 +301,7 @@ impl Xlsx {
     fn key(&mut self, key: KeyEvent) {
         let (max_row, max_col) = self.size();
         let sheets = self.wb.sheet_names().len();
+        self.state.set_follow_cursor(true);
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1, 0),
             KeyCode::Down | KeyCode::Char('j') => self.move_by(1, 0),
@@ -352,8 +393,7 @@ impl Pptx {
         } else if scroll == 0 && divider.contains(pos) {
             self.divider.start(0, pos.x, outline.width);
         } else {
-            let rows = scroll.clamp(-(i16::MAX as isize), i16::MAX as isize) as i16;
-            self.scroll = self.scroll.saturating_add_signed(rows);
+            self.scroll = self.scroll.saturating_add_signed(scroll);
         }
     }
 
@@ -368,8 +408,22 @@ impl Pptx {
             self.top = self.selected + 1 - rows;
         }
         if let Some(slide) = slides.get(self.selected) {
-            let visible = &slides[self.top..(self.top + rows).min(slides.len())];
-            let widget = SlideDeckOutline::new(visible, t).selected(slide.slide_id);
+            let mut visible = slides[self.top..(self.top + rows).min(slides.len())].to_vec();
+            for info in &mut visible {
+                if info.title.is_none()
+                    && let Ok(shapes) = self.deck.shapes(info.slide_id)
+                {
+                    let mut text = vec![];
+                    shapes_text(&shapes, &mut text);
+                    info.title = text
+                        .iter()
+                        .flat_map(|s| s.lines())
+                        .map(str::trim)
+                        .find(|s| !s.is_empty())
+                        .map(|s| sanitize_terminal_text(s).into_owned());
+                }
+            }
+            let widget = SlideDeckOutline::new(&visible, t).selected(slide.slide_id);
             frame.render_widget(widget, outline);
         }
         let rule = Style::new().fg(t.border);
@@ -382,45 +436,43 @@ impl Pptx {
             lines.extend([Line::raw(""), Line::styled("Notes", heading)]);
             lines.extend(self.notes_text.lines().map(Line::raw));
         }
-        // Wrapped rows, at least: the last line can still reach the top.
-        let width = usize::from(pane.width.max(1));
-        let wrapped: usize = lines.iter().map(|l| l.width().div_ceil(width).max(1)).sum();
-        let max = u16::try_from(wrapped.saturating_sub(1)).unwrap_or(u16::MAX);
-        self.scroll = self.scroll.min(max);
-        let text = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((self.scroll, 0))
-            .style(Style::new().fg(t.fg_primary));
-        frame.render_widget(text, pane);
+        let rows = wrap_lines(&lines, pane.width.into());
+        let height = usize::from(pane.height);
+        self.scroll = self.scroll.min(rows.len().saturating_sub(height));
+        let visible = rows
+            .into_iter()
+            .skip(self.scroll)
+            .take(height)
+            .collect::<Vec<_>>();
+        frame.render_widget(
+            Paragraph::new(visible).style(Style::new().fg(t.fg_primary)),
+            pane,
+        );
     }
 }
 
-/// The text of `shapes` in order: a line per paragraph and a `|`-joined line per table row.
-fn shapes_text(shapes: &[ShapeNode], out: &mut Vec<String>) {
-    for shape in shapes {
-        match &shape.kind {
-            ShapeKind::Shape {
-                text: Some(body), ..
-            } => out.extend(body_text(body)),
-            ShapeKind::Group { children, .. } => shapes_text(children, out),
-            ShapeKind::GraphicFrame(GraphicFrameKind::Table(table)) => {
-                for row in &table.rows {
-                    let cells = row.cells.iter().filter(|c| !c.h_merge && !c.v_merge);
-                    let cells: Vec<String> = cells.map(|c| body_text(&c.text).join(" ")).collect();
-                    out.push(cells.join(" | "));
-                }
+// Break before a wide grapheme would straddle the right edge.
+fn wrap_lines<'a>(lines: &'a [Line<'a>], width: usize) -> Vec<Line<'a>> {
+    let mut rows = vec![];
+    for line in lines {
+        let mut row = Line::default();
+        let mut used = 0;
+        for g in line.styled_graphemes(Style::default()) {
+            let w = g.symbol.width();
+            if used + w > width && used != 0 {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
             }
-            _ => {}
+            if let Some(last) = row.spans.last_mut()
+                && last.style == g.style
+            {
+                last.content.to_mut().push_str(g.symbol);
+            } else {
+                row.push_span(ratatui::text::Span::styled(g.symbol, g.style));
+            }
+            used += w;
         }
+        rows.push(row);
     }
-}
-
-fn body_text(body: &TextBody) -> Vec<String> {
-    fn run(r: &TextRun) -> &str {
-        if r.line_break { "\n" } else { &r.text }
-    }
-    body.paragraphs
-        .iter()
-        .map(|p| p.runs.iter().map(run).collect())
-        .collect()
+    rows
 }

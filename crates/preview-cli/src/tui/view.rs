@@ -80,7 +80,7 @@ pub fn draw(
         #[cfg(feature = "office")]
         Some(Body::Office {
             view: Some(view), ..
-        }) => view.draw(frame, content, &t),
+        }) => app.redraw = view.draw(frame, content, &t),
         Some(Body::Message(text) | Body::Office { text, .. }) => message(frame, content, text, &t),
         Some(Body::Html(state)) => {
             let ctx = HtmlRenderContext::new(&semantic)
@@ -113,10 +113,6 @@ pub fn draw(
                 .with_graphics_caps(caps)
                 .with_active_pixels(active);
             render_image_preview_modal(frame.buffer_mut(), content, &mut v.state, &ctx, pixels);
-            if let Some(selected) = v.toc {
-                pixels.clear();
-                draw_outline(frame, content, &v.outline, selected, &t);
-            }
         }
         Some(Body::Text(view)) => {
             (app.hits.text, app.hits.text_scrollbar) = draw_text(frame, content, view, &t);
@@ -128,6 +124,12 @@ pub fn draw(
         #[cfg(feature = "cdp")]
         Some(Body::Web(..)) => {}
     }
+    if let Some(Body::Visual(v)) = app.tabs.get(app.active).map(|t| &t.body)
+        && let Some(selected) = v.toc
+    {
+        pixels.clear();
+        app.hits.outline = Some(draw_outline(frame, content, &v.outline, selected, &t));
+    }
     draw_status(frame, status, app, &t);
     if let Some(picker) = &mut app.picker {
         pixels.clear();
@@ -136,13 +138,44 @@ pub fn draw(
 }
 
 fn draw_tabs(frame: &mut Frame, area: Rect, app: &mut App, t: &ThemeTokens) {
-    app.hits.tabs.clear();
-    let mut x = area.x;
+    let labels = app
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| {
+            let title = truncate_width(&sanitize_terminal_inline(&tab.title), 24);
+            format!(" {}:{title} ", i + 1)
+        })
+        .collect::<Vec<_>>();
+    let room = usize::from(area.width);
+    let mut start = 0;
+    let mut used = labels
+        .iter()
+        .take(app.active + 1)
+        .map(|l| l.width())
+        .sum::<usize>();
+    while start < app.active
+        && used + usize::from(start > 0) + usize::from(app.active + 1 < labels.len()) > room
+    {
+        used -= labels[start].width();
+        start += 1;
+    }
     let mut spans = Vec::new();
-    for (i, tab) in app.tabs.iter().enumerate() {
-        let title = truncate_width(&sanitize_terminal_inline(&tab.title), 24);
-        let label = format!(" {}:{title} ", i + 1);
-        let width = (label.width() as u16).min(area.right().saturating_sub(x));
+    let mut x = area.x;
+    if start > 0 && room > 1 {
+        spans.push(Span::raw("‹"));
+        x += 1;
+    }
+    for (i, label) in labels.iter().enumerate().skip(start) {
+        let left = usize::from(area.right() - x);
+        let more = i + 1 < labels.len() && left > 1;
+        let available = left - usize::from(more);
+        if i > app.active && label.width() > available {
+            spans.push(Span::raw("›"));
+            break;
+        }
+        let label = truncate_width(label, available);
+        let width = label.width() as u16;
         let style = if i == app.active {
             Style::new()
                 .fg(t.selection_fg)
@@ -151,9 +184,12 @@ fn draw_tabs(frame: &mut Frame, area: Rect, app: &mut App, t: &ThemeTokens) {
         } else {
             Style::new().fg(t.fg_muted).bg(t.bg_header)
         };
-        app.hits.tabs.push(Rect::new(x, area.y, width, 1));
+        app.hits.tabs.push((i, Rect::new(x, area.y, width, 1)));
         x += width;
         spans.push(Span::styled(label, style));
+        if x == area.right() {
+            break;
+        }
     }
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::new().bg(t.bg_header)),
@@ -206,14 +242,16 @@ fn draw_text(
     let height = usize::from(area.height);
     let gutter = view.lines.len().max(1).to_string().len() + 1;
     let width = usize::from(area.width).saturating_sub(gutter + 1).max(1);
-    let end = (view.top + height).min(view.lines.len());
+    view.reflow(width);
+    let (first, offset) = view.position();
+    let end = (first + height).min(view.lines.len());
     let segments = view
         .highlighter
         .as_mut()
         .map(|h| h.highlight_until(&view.lines, end));
     let current_hit = view.search.hits.get(view.search.current).copied();
     let mut rows: Vec<Line> = Vec::with_capacity(height);
-    for i in view.top..end {
+    for i in first..end {
         let styled: Vec<(&str, Style)> = match segments {
             Some(segments) if i < segments.len() => segments[i]
                 .iter()
@@ -231,6 +269,7 @@ fn draw_text(
         for (k, chunk) in cut(&styled, view.left, width, view.wrap)
             .into_iter()
             .enumerate()
+            .skip(if i == first { offset } else { 0 })
         {
             let number = if k == 0 {
                 format!("{:>w$} ", i + 1, w = gutter - 1)
@@ -250,7 +289,7 @@ fn draw_text(
     }
     frame.render_widget(Paragraph::new(rows).style(Style::new().bg(t.bg_code)), area);
     let track = Rect::new(area.right().saturating_sub(1), area.y, 1, area.height);
-    let geom = ScrollbarGeom::new(track, view.lines.len(), height, view.top);
+    let geom = ScrollbarGeom::new(track, view.total(), height, view.top);
     let style = Style::new().fg(t.fg_subtle);
     render_scrollbar(
         frame.buffer_mut(),
@@ -270,9 +309,12 @@ fn draw_outline(
     items: &[OutlineItem],
     selected: usize,
     t: &ThemeTokens,
-) {
+) -> (Rect, usize) {
     let width = area.width.saturating_sub(4).min(64);
-    let height = (area.height.saturating_sub(2)).min(items.len() as u16 + 2);
+    let height = items
+        .len()
+        .saturating_add(2)
+        .min(usize::from(area.height.saturating_sub(2))) as u16;
     let rect = Rect::new(area.x + (area.width - width) / 2, area.y + 1, width, height);
     let rows = usize::from(height.saturating_sub(2));
     let inner = usize::from(width.saturating_sub(2));
@@ -299,6 +341,7 @@ fn draw_outline(
             .style(Style::new().fg(t.fg_muted).bg(t.bg_elevated)),
         rect,
     );
+    (rect.inner(ratatui::layout::Margin::new(1, 1)), top)
 }
 
 fn segment_style(segment: &Segment) -> Style {
@@ -311,6 +354,20 @@ fn segment_style(segment: &Segment) -> Style {
         style = style.add_modifier(Modifier::ITALIC);
     }
     style
+}
+
+fn advance(used: &mut usize, w: usize, width: usize) -> bool {
+    let next = *used > 0 && *used + w > width;
+    *used = if next { w } else { *used + w };
+    next
+}
+
+pub fn row_count(s: &str, width: usize) -> usize {
+    let mut used = 0;
+    1 + s
+        .chars()
+        .filter(|ch| advance(&mut used, ch.width().unwrap_or(0), width))
+        .count()
 }
 
 /// Cuts styled text into display rows of `width` columns after skipping `skip` columns; without
@@ -326,18 +383,19 @@ fn cut(text: &[(&str, Style)], skip: usize, width: usize, wrap: bool) -> Vec<Vec
             if col <= skip {
                 continue;
             }
-            if used + w > width {
+            if advance(&mut used, w, width) {
                 if !wrap {
-                    break;
+                    if !run.is_empty() {
+                        rows[0].push(Span::styled(run, style));
+                    }
+                    return rows;
                 }
                 rows.last_mut()
                     .expect("non-empty")
                     .push(Span::styled(std::mem::take(&mut run), style));
                 rows.push(Vec::new());
-                used = 0;
             }
             run.push(ch);
-            used += w;
         }
         if !run.is_empty() {
             rows.last_mut()
@@ -357,6 +415,8 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
         _ => None,
     };
     let open = |app: &Option<&str>| app.map(|app| format!("e open in {app}  "));
+    let file = tab.is_some_and(|t| t.path.is_some());
+    let local = if file { "o open  " } else { "" };
     let left = match body {
         _ if text.is_some_and(|view| view.search.typing) => {
             format!("/{}▏", text.map_or("", |view| view.search.query.as_str()))
@@ -384,18 +444,29 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
                 view.search.hits.len()
             )
         }
-        Some(Body::Text(_)) => {
-            "/ search  w wrap  p pretty JSON  b files  Ctrl+T theme  q quit".into()
-        }
-        Some(Body::Visual(v)) if v.text.is_some() => {
-            "F6 pixels  g go to page  / search  w wrap  q quit".into()
-        }
-        Some(Body::Visual(v)) if v.is_pdf() => {
-            "[ ] page  g go to  O outline  F6 text  +/- zoom  p protocol  o open  q quit".into()
-        }
-        Some(Body::Visual(_)) => {
-            "[ ] page  +/- zoom  p protocol  o open  r reload  b files  q quit".into()
-        }
+        Some(Body::Text(view)) => format!(
+            "/ search  w wrap  {}b files  Ctrl+T theme  q quit",
+            if view.is_json() {
+                "p pretty JSON  "
+            } else {
+                ""
+            }
+        ),
+        Some(Body::Visual(v)) if v.text.is_some() => format!(
+            "{}g go to page  O outline  / search  w wrap  q quit",
+            if app.text_mode { "" } else { "F6 pixels  " }
+        ),
+        Some(Body::Visual(v)) => format!(
+            "{}{}+/- zoom  {}{}r reload  b files  q quit",
+            if v.state.count > 1 { "[ ] page  " } else { "" },
+            if v.is_pdf() {
+                "g go to  O outline  F6 text  "
+            } else {
+                ""
+            },
+            if app.text_mode { "" } else { "p protocol  " },
+            local
+        ),
         #[cfg(feature = "office")]
         Some(Body::Office {
             app,
@@ -411,29 +482,28 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
         }
         #[cfg(feature = "cdp")]
         Some(Body::Web(..)) => format!(
-            "F6 text  Alt+O browser  Ctrl+R reload  Ctrl+B files  Ctrl+Q quit  [{} · CDP]",
+            "F6 rich view  {}Ctrl+R reload  Ctrl+B files  Ctrl+Q quit  [{} · CDP]",
+            if file { "Alt+O browser  " } else { "" },
             app.caps.protocol.label()
         ),
-        Some(Body::Html(state)) if app.web_available() && is_html(state) => {
-            "F6 web  m rich/raw  Tab links  Enter follow  o open  r reload  b files  q quit".into()
-        }
-        Some(Body::Html(_)) => {
-            "m rich/raw  Tab links  Enter follow  o open  r reload  b files  q quit".into()
-        }
+        Some(Body::Html(state)) => format!(
+            "{}m rich/raw  Tab links  Enter follow  {local}r reload  b files  q quit",
+            if app.web_available() && is_html(state) {
+                "F6 web  "
+            } else {
+                ""
+            }
+        ),
         _ => "b files  Ctrl+T theme  q quit".into(),
     };
     let right = tab.map_or(String::new(), |_| {
         format!(" {}/{} ", app.active + 1, app.tabs.len())
     });
     let width = usize::from(area.width).saturating_sub(right.width());
+    let truncated = truncate_width(&sanitize_terminal_inline(&left), width);
+    let pad = " ".repeat(width.saturating_sub(truncated.width()));
     let line = Line::from(vec![
-        Span::styled(
-            format!(
-                "{:<width$}",
-                truncate_width(&sanitize_terminal_inline(&left), width)
-            ),
-            Style::new().fg(t.fg_muted),
-        ),
+        Span::styled(format!("{truncated}{pad}"), Style::new().fg(t.fg_muted)),
         Span::styled(right, Style::new().fg(t.accent)),
     ]);
     frame.render_widget(
@@ -489,6 +559,8 @@ mod tests {
         assert_eq!(rows("가나다라", 0, 4, true), ["가나", "다라"]);
         assert_eq!(rows("가나다라", 2, 4, false), ["나다"]);
         assert_eq!(rows("abcdef", 0, 4, false), ["abcd"]);
+        let styled = cut(&[("abc한", Style::new()), ("x", Style::new())], 0, 4, false);
+        assert_eq!(styled[0], vec![Span::raw("abc")]);
         assert_eq!(truncate_width("가나다라", 5), "가나…");
         assert_eq!(truncate_left("C:/very/long/path", 8), "…ng/path");
     }
