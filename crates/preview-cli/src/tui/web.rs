@@ -10,7 +10,7 @@ use bitefoundry_media::{
     compute_dirty_sixel_strips, emit_kitty_dirty_bands_with_options, emit_sixel_strip_with_scratch,
     encode_iterm2_rgba, write_tmux_passthrough,
 };
-use bitefoundry_tui_chrome::normalize_ime_key;
+
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton as Button, MouseEvent, MouseEventKind,
 };
@@ -87,7 +87,7 @@ impl WebView {
     /// change repaints in full.
     pub fn prepare(&mut self, rect: Rect, caps: &TerminalGraphicsCaps) {
         let geom = band_geom(rect, caps);
-        if geom.cols == 0 || geom.rows == 0 {
+        if geom.cols == 0 || geom.rows == 0 || geom.px_w == 0 || geom.cell_h == 0 {
             self.release();
             self.geom = None;
             return;
@@ -301,42 +301,6 @@ fn resample(frame: preview_cdp::RenderedFrame, (w, h): (u32, u32)) -> Vec<u8> {
     pixels
 }
 
-/// Keys the viewer keeps while the page has the keyboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Chrome {
-    RichView,
-    Quit,
-    CloseTab,
-    NextTab,
-    PrevTab,
-    Tab(usize),
-    OpenFiles,
-    ToggleFiles,
-    Theme,
-    Reload,
-    Browser,
-}
-
-pub fn chrome_key(key: KeyEvent) -> Option<Chrome> {
-    let key = normalize_ime_key(key);
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    Some(match key.code {
-        KeyCode::F(6) => Chrome::RichView,
-        KeyCode::Char('c' | 'q') if ctrl => Chrome::Quit,
-        KeyCode::Char('w') if ctrl => Chrome::CloseTab,
-        KeyCode::Tab if ctrl => Chrome::NextTab,
-        KeyCode::BackTab if ctrl => Chrome::PrevTab,
-        KeyCode::Char(d @ '1'..='9') if alt => Chrome::Tab(d as usize - '1' as usize),
-        KeyCode::Char('o') if ctrl => Chrome::OpenFiles,
-        KeyCode::Char('b') if ctrl => Chrome::ToggleFiles,
-        KeyCode::Char('t') if ctrl => Chrome::Theme,
-        KeyCode::Char('r') if ctrl => Chrome::Reload,
-        KeyCode::Char('o') if alt => Chrome::Browser,
-        _ => return None,
-    })
-}
-
 /// CDP modifier bits: Alt 1, Ctrl 2, Meta 4, Shift 8.
 fn cdp_modifiers(m: KeyModifiers) -> u32 {
     [
@@ -366,13 +330,21 @@ pub fn key_input(key: KeyEvent) -> Option<KeyEventInput> {
         )
     };
     let (kind, name, code, text, vk) = match key.code {
-        KeyCode::Char(c) if !c.is_ascii() => (
-            KeyKind::InsertText,
-            String::new(),
-            String::new(),
-            c.to_string(),
-            0,
-        ),
+        KeyCode::Char(c)
+            if !c.is_ascii()
+                || (key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && bitefoundry_tui_chrome::printable_text_char(key).is_some()) =>
+        {
+            (
+                KeyKind::InsertText,
+                String::new(),
+                String::new(),
+                c.to_string(),
+                0,
+            )
+        }
         KeyCode::Char(c) => {
             let upper = c.to_ascii_uppercase();
             let code = match c {
@@ -503,6 +475,7 @@ pub fn mouse_input(
 
 #[cfg(test)]
 mod tests {
+    use super::super::app::{Chrome, chrome_key};
     use super::*;
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -511,6 +484,12 @@ mod tests {
 
     #[test]
     fn keys_map_to_browser_events() {
+        let altgr = key_input(key(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ))
+        .unwrap();
+        assert_eq!(altgr.kind, KeyKind::InsertText);
         let shift_left = key_input(key(KeyCode::Left, KeyModifiers::SHIFT)).unwrap();
         assert_eq!(
             (
@@ -748,6 +727,29 @@ mod tests {
         web.emit(&mut sixel, TerminalImageProtocol::Sixel, false, &mut ids)
             .unwrap();
         assert!(sixel.windows(2).any(|w| w == b"\x1bP"));
+        web.prepare(
+            Rect::new(0, 1, 260, 18),
+            &TerminalGraphicsCaps {
+                protocol: TerminalImageProtocol::Sixel,
+                cell_px: (16, 24),
+                cell_px_exact: true,
+            },
+        );
+        while !web.poll().0 {
+            assert!(
+                Instant::now() < deadline,
+                "oversized display: {:?}",
+                web.session.last_error()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(web.frame.len(), 4160 * 432 * 4);
+        assert_eq!(web.canvas_rect(), Rect::new(0, 1, 260, 18));
+        web.prepare(Rect::ZERO, &caps);
+        assert!(web.canvas_rect().is_empty());
+        let mut out = vec![];
+        web.emit(&mut out, caps.protocol, false, &mut ids).unwrap();
+        assert!(out.is_empty());
         drop(web);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -128,6 +128,24 @@ impl OfficeView {
         }
     }
 
+    pub fn clear_search(&mut self) -> bool {
+        if let Self::Docx(d) = self
+            && !d.state.search_query.is_empty()
+        {
+            d.state.set_search_query("");
+            return true;
+        }
+        false
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if let Self::Docx(d) = self
+            && let Some(query) = &mut d.search
+        {
+            query.extend(text.chars().filter(|c| !c.is_control()));
+        }
+    }
+
     /// Status-line hints for the view.
     pub fn hints(&self) -> String {
         match self {
@@ -232,7 +250,7 @@ impl Docx {
     fn key(&mut self, key: KeyEvent) {
         if let Some(query) = &mut self.search {
             match key.code {
-                KeyCode::Char(c) => query.push(c),
+                KeyCode::Char(_) => query.extend(bitefoundry_tui_chrome::printable_text_char(key)),
                 KeyCode::Backspace => {
                     query.pop();
                 }

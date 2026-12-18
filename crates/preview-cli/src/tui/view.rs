@@ -1,12 +1,13 @@
 //! Frame drawing: tab bar, directory browser, content views and status line.
 
 use bitefoundry_runtime::safe_text::sanitize_terminal_inline;
-use bitefoundry_theme::{SemanticStyles, ThemeTokens, draw_theme_picker_layout};
+use bitefoundry_theme::{SemanticStyles, ThemeTokens, draw_theme_picker_layout_with_confirm_label};
 use bitefoundry_tui_chrome::text::truncate_width;
 use bitefoundry_tui_mouse::{ScrollbarGeom, ScrollbarStyle, divider_hit_rect, render_scrollbar};
 use bitefoundry_tui_preview::{
-    ActivePixelGraphic, HtmlRenderContext, ImageRenderContext, PixelLayerPlacement,
-    TerminalGraphicsCaps, render_html_preview_modal, render_image_preview_modal,
+    ActivePixelGraphic, HtmlRenderContext, ImageRenderContext, ImageRenderOptions,
+    PixelLayerPlacement, TerminalGraphicsCaps, draw_image_preview_modal_with_options,
+    render_html_preview_modal,
 };
 use preview_core::OutlineItem;
 use preview_core::code_data::Segment;
@@ -27,7 +28,12 @@ pub fn draw(
 ) {
     let area = frame.area();
     app.hits = Default::default();
+    let caps = app.caps;
     if area.height <= 2 || area.width == 0 {
+        #[cfg(feature = "cdp")]
+        if let Some(web) = app.active_web() {
+            web.prepare(Rect::ZERO, &caps);
+        }
         return;
     }
     let t = app.tokens.clone();
@@ -63,13 +69,12 @@ pub fn draw(
     }
 
     let semantic = SemanticStyles::new(t.clone());
-    let active = if app.picker.is_some() {
-        &[][..]
-    } else {
-        active
-    };
+    let active = if app.modal() { &[][..] } else { active };
     app.prepare_visual(content);
-    let caps = app.caps;
+    #[cfg(feature = "cdp")]
+    if let Some(web) = app.active_web() {
+        web.prepare(content, &caps);
+    }
     match app.tabs.get_mut(app.active).map(|tab| &mut tab.body) {
         None => message(
             frame,
@@ -112,7 +117,17 @@ pub fn draw(
             let ctx = ImageRenderContext::new(&semantic, key, rendered)
                 .with_graphics_caps(caps)
                 .with_active_pixels(active);
-            render_image_preview_modal(frame.buffer_mut(), content, &mut v.state, &ctx, pixels);
+            draw_image_preview_modal_with_options(
+                frame,
+                content,
+                &mut v.state,
+                &ctx,
+                pixels,
+                ImageRenderOptions {
+                    show_close_hint: false,
+                    protocol_button_enabled: !app.text_mode,
+                },
+            );
         }
         Some(Body::Text(view)) => {
             (app.hits.text, app.hits.text_scrollbar) = draw_text(frame, content, view, &t);
@@ -131,9 +146,19 @@ pub fn draw(
         app.hits.outline = Some(draw_outline(frame, content, &v.outline, selected, &t));
     }
     draw_status(frame, status, app, &t);
-    if let Some(picker) = &mut app.picker {
+    if let Some(spec) = &app.confirm {
         pixels.clear();
-        app.hits.picker = Some(draw_theme_picker_layout(frame, area, picker, &t, None));
+        app.hits.confirm = bitefoundry_tui_chrome::confirm::render_confirm_modal_with_layout(
+            frame.buffer_mut(),
+            area,
+            spec,
+            &semantic,
+        );
+    } else if let Some(picker) = &mut app.picker {
+        pixels.clear();
+        app.hits.picker = Some(draw_theme_picker_layout_with_confirm_label(
+            frame, area, picker, &t, None, "Apply",
+        ));
     }
 }
 
@@ -266,12 +291,13 @@ fn draw_text(
         } else {
             Style::new().fg(t.fg_subtle)
         };
-        for (k, chunk) in cut(&styled, view.left, width, view.wrap)
+        let start = if i == first { offset } else { 0 };
+        let visible = start..start + (height - rows.len());
+        for (k, chunk) in cut(&styled, view.left, width, view.wrap, visible)
             .into_iter()
             .enumerate()
-            .skip(if i == first { offset } else { 0 })
         {
-            let number = if k == 0 {
+            let number = if k + start == 0 {
                 format!("{:>w$} ", i + 1, w = gutter - 1)
             } else {
                 " ".repeat(gutter)
@@ -372,8 +398,15 @@ pub fn row_count(s: &str, width: usize) -> usize {
 
 /// Cuts styled text into display rows of `width` columns after skipping `skip` columns; without
 /// `wrap` only the first row is kept.
-fn cut(text: &[(&str, Style)], skip: usize, width: usize, wrap: bool) -> Vec<Vec<Span<'static>>> {
+fn cut(
+    text: &[(&str, Style)],
+    skip: usize,
+    width: usize,
+    wrap: bool,
+    visible: std::ops::Range<usize>,
+) -> Vec<Vec<Span<'static>>> {
     let mut rows = vec![Vec::new()];
+    let mut row = 0;
     let (mut col, mut used) = (0, 0);
     for &(part, style) in text {
         let mut run = String::new();
@@ -384,16 +417,21 @@ fn cut(text: &[(&str, Style)], skip: usize, width: usize, wrap: bool) -> Vec<Vec
                 continue;
             }
             if advance(&mut used, w, width) {
-                if !wrap {
-                    if !run.is_empty() {
-                        rows[0].push(Span::styled(run, style));
-                    }
+                if !run.is_empty() {
+                    rows.last_mut()
+                        .unwrap()
+                        .push(Span::styled(std::mem::take(&mut run), style));
+                }
+                row += 1;
+                if !wrap || row >= visible.end {
                     return rows;
                 }
-                rows.last_mut()
-                    .expect("non-empty")
-                    .push(Span::styled(std::mem::take(&mut run), style));
-                rows.push(Vec::new());
+                if row > visible.start {
+                    rows.push(Vec::new());
+                }
+            }
+            if row < visible.start {
+                continue;
             }
             run.push(ch);
         }
@@ -418,6 +456,19 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
     let file = tab.is_some_and(|t| t.path.is_some());
     let local = if file { "o open  " } else { "" };
     let left = match body {
+        Some(Body::Html(_)) if app.html_search.is_some() => {
+            format!("/{}▏", app.html_search.as_deref().unwrap_or_default())
+        }
+        Some(Body::Html(state)) if state.pending_script_url().is_some() => format!(
+            "O open  Esc dismiss  {}",
+            sanitize_terminal_inline(state.pending_script_url().unwrap_or_default())
+        ),
+        Some(Body::Html(state)) if !state.search_query().is_empty() => format!(
+            "/{}  {}/{} matches  n/N next/prev  Esc clear",
+            state.search_query(),
+            state.active_search_match().map_or(0, |i| i + 1),
+            state.search_match_count()
+        ),
         _ if text.is_some_and(|view| view.search.typing) => {
             format!("/{}▏", text.map_or("", |view| view.search.query.as_str()))
         }
@@ -487,7 +538,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, t: &ThemeTokens) {
             app.caps.protocol.label()
         ),
         Some(Body::Html(state)) => format!(
-            "{}m rich/raw  Tab links  Enter follow  {local}r reload  b files  q quit",
+            "/ search  {}m rich/raw  Tab links  Enter follow  {local}r reload  q quit",
             if app.web_available() && is_html(state) {
                 "F6 web  "
             } else {
@@ -548,7 +599,7 @@ mod tests {
     use super::*;
 
     fn rows(text: &str, skip: usize, width: usize, wrap: bool) -> Vec<String> {
-        cut(&[(text, Style::new())], skip, width, wrap)
+        cut(&[(text, Style::new())], skip, width, wrap, 0..usize::MAX)
             .into_iter()
             .map(|row| row.iter().map(|s| s.content.as_ref()).collect())
             .collect()
@@ -559,7 +610,13 @@ mod tests {
         assert_eq!(rows("가나다라", 0, 4, true), ["가나", "다라"]);
         assert_eq!(rows("가나다라", 2, 4, false), ["나다"]);
         assert_eq!(rows("abcdef", 0, 4, false), ["abcd"]);
-        let styled = cut(&[("abc한", Style::new()), ("x", Style::new())], 0, 4, false);
+        let styled = cut(
+            &[("abc한", Style::new()), ("x", Style::new())],
+            0,
+            4,
+            false,
+            0..1,
+        );
         assert_eq!(styled[0], vec![Span::raw("abc")]);
         assert_eq!(truncate_width("가나다라", 5), "가나…");
         assert_eq!(truncate_left("C:/very/long/path", 8), "…ng/path");
