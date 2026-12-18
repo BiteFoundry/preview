@@ -38,6 +38,12 @@ use crate::cli::{SourceOpts, TuiArgs};
 use crate::output;
 
 pub struct App {
+    pub input: (
+        std::sync::mpsc::Sender<super::Input>,
+        std::sync::mpsc::Receiver<super::Input>,
+    ),
+    #[cfg(feature = "cdp")]
+    pub jobs: Vec<WebJob>,
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub tree: Tree,
@@ -87,7 +93,22 @@ pub struct Hits {
     pub picker: Option<ThemePickerLayout>,
 }
 
+#[cfg(feature = "cdp")]
+pub struct WebJob {
+    tab: u64,
+    generation: u64,
+    req: u64,
+    stamp: Option<FileStamp>,
+    reload: bool,
+    cancel: preview_cdp::CancelHandle,
+    worker: std::thread::JoinHandle<Result<Box<WebView>>>,
+}
+
 pub struct Tab {
+    #[cfg(feature = "cdp")]
+    manual_rich: bool,
+    #[cfg(feature = "cdp")]
+    failed: Option<FileStamp>,
     pub id: u64,
     /// Bumped on every reload, so pixel graphics of the old content are never reused.
     pub generation: u64,
@@ -103,7 +124,7 @@ pub enum Body {
     Html(Box<HtmlPreviewState>),
     /// An HTML file as a live page in a local browser (`F6` from the rich view).
     #[cfg(feature = "cdp")]
-    Web(Box<WebView>),
+    Web(Box<WebView>, Box<HtmlPreviewState>),
     Visual(Box<Visual>),
     Text(Box<TextView>),
     Office {
@@ -172,6 +193,9 @@ impl App {
     pub fn new(args: &TuiArgs) -> Result<Self> {
         let dir = std::path::absolute(".")?;
         Ok(Self {
+            input: std::sync::mpsc::channel(),
+            #[cfg(feature = "cdp")]
+            jobs: vec![],
             tabs: Vec::new(),
             active: 0,
             tree: Tree::new(dir),
@@ -241,6 +265,10 @@ impl App {
         self.push(Tab {
             id: 0,
             generation: 0,
+            #[cfg(feature = "cdp")]
+            manual_rich: false,
+            #[cfg(feature = "cdp")]
+            failed: None,
             title,
             path: None,
             kind,
@@ -284,6 +312,10 @@ impl App {
         self.push(Tab {
             id: 0,
             generation: 0,
+            #[cfg(feature = "cdp")]
+            manual_rich: false,
+            #[cfg(feature = "cdp")]
+            failed: None,
             title,
             path: Some(canonical),
             kind,
@@ -410,6 +442,23 @@ impl App {
         let Some(tab) = self.tabs.get(index) else {
             return false;
         };
+        #[cfg(feature = "cdp")]
+        if force
+            && tab.path.is_none()
+            && let Body::Web(web, _) = &tab.body
+        {
+            return self.start_web(index, web.source.clone(), None, true);
+        }
+        #[cfg(feature = "cdp")]
+        if force
+            && tab.path.is_none()
+            && tab.manual_rich
+            && self.pending(tab).is_none()
+            && matches!(tab.body, Body::Html(_))
+        {
+            self.toggle_web();
+            return true;
+        }
         let Some(path) = tab.path.clone() else {
             return false;
         };
@@ -417,8 +466,30 @@ impl App {
         if before.is_none() || (!force && before == tab.stamp) {
             return false;
         }
-        let Ok(bytes) = pio::read_regular_bounded(&path, self.max_bytes, false) else {
+        #[cfg(feature = "cdp")]
+        if (!force && tab.failed == before) || self.pending(tab).is_some_and(|j| j.stamp == before)
+        {
             return false;
+        }
+        let bytes = match pio::read_regular_bounded(&path, self.max_bytes, false) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                #[cfg(feature = "cdp")]
+                {
+                    if matches!(tab.body, Body::Web(..))
+                        || self.pending(tab).is_some()
+                        || tab.failed.is_some()
+                    {
+                        self.cancel_web(index);
+                        let tab = &mut self.tabs[index];
+                        tab.failed = before;
+                        tab.manual_rich = true;
+                        tab.take_web();
+                    }
+                }
+                self.status = sanitize_terminal_inline(&format!("{err:#}")).into();
+                return true;
+            }
         };
         if FileStamp::capture(&path) != before {
             return false;
@@ -429,25 +500,25 @@ impl App {
             source = source.with_base_dir(dir.to_path_buf());
         }
         let source = source.with_path(path);
-        // A live page reloads in place, keeping its browser.
         #[cfg(feature = "cdp")]
-        let source = match &mut self.tabs[index].body {
-            Body::Web(web) => {
-                let _ = web.session.reload();
-                web.source = source;
-                None
-            }
-            _ => Some(source),
-        };
-        #[cfg(not(feature = "cdp"))]
-        let source = Some(source);
-        if let Some(source) = source {
-            let mut body = self.body(source, true);
-            let tab = &mut self.tabs[index];
-            carry_position(&tab.body, &mut body);
-            tab.body = body;
+        if !source.bytes.is_empty()
+            && source.kind == FileKind::Html
+            && (matches!(tab.body, Body::Web(..))
+                || self.pending(tab).is_some()
+                || tab.failed.is_some())
+        {
+            return self.start_web(index, source, before, true);
         }
+        #[cfg(feature = "cdp")]
+        self.cancel_web(index);
+        let mut body = self.body(source, true);
         let tab = &mut self.tabs[index];
+        carry_position(&tab.body, &mut body);
+        tab.body = body;
+        #[cfg(feature = "cdp")]
+        {
+            tab.failed = None;
+        }
         tab.stamp = before;
         tab.generation += 1;
         self.status = format!("reloaded {}", sanitize_terminal_inline(&tab.title));
@@ -556,7 +627,7 @@ impl App {
             key.modifiers.contains(KeyModifiers::ALT),
         );
         match key.code {
-            KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('c' | 'q') if ctrl => self.quit = true,
             KeyCode::Char('q') if !ctrl && !alt => self.quit = true,
             KeyCode::Char('w') if ctrl => self.close_tab(),
             KeyCode::Char('t') if ctrl => {
@@ -570,6 +641,10 @@ impl App {
             KeyCode::Char('b') if !ctrl => {
                 self.show_tree = !self.show_tree;
                 self.tree_focus = self.show_tree;
+            }
+            #[cfg(feature = "cdp")]
+            KeyCode::Char('r') if ctrl => {
+                self.reload(self.active, true);
             }
             KeyCode::Char('r') if !ctrl && self.tree_focus => self.tree.load(),
             KeyCode::Char('r') if !ctrl => {
@@ -624,6 +699,8 @@ impl App {
             return;
         }
         self.selection.clear();
+        #[cfg(feature = "cdp")]
+        self.cancel_web(self.active);
         self.tabs.remove(self.active);
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
         if self.tabs.is_empty() {
@@ -719,7 +796,7 @@ impl App {
             }
             Body::Office { .. } | Body::Message(_) => {}
             #[cfg(feature = "cdp")]
-            Body::Web(_) => {}
+            Body::Web(..) => {}
         }
     }
 
@@ -886,14 +963,16 @@ impl App {
             } => view.mouse(pos, scroll),
             Body::Text(_) | Body::Office { .. } | Body::Message(_) => {}
             #[cfg(feature = "cdp")]
-            Body::Web(_) => {}
+            Body::Web(..) => {}
         }
     }
 
     fn mouse_drag(&mut self, pos: Position) {
         if self.divider.is_dragging() {
             let max = self.hits.content.right() / 2;
-            if let Some(width) = self.divider.update(pos.x, 12, max) {
+            if let Some(width) = self.divider.update(pos.x, 12, max)
+                && !self.web_live()
+            {
                 self.tree_width = width;
             }
             return;
@@ -928,7 +1007,11 @@ impl App {
     /// Ends a drag: copies a text selection, or clicks the HTML view when the pointer never
     /// moved far enough to start one.
     fn mouse_up(&mut self, pos: Position) {
-        if self.divider.end().is_some() || self.text_scrollbar.end().is_some() {
+        if let Some(width) = self.divider.end() {
+            self.tree_width = width;
+            return;
+        }
+        if self.text_scrollbar.end().is_some() {
             return;
         }
         let clicked = self.selection.is_pending();
@@ -972,7 +1055,7 @@ impl App {
     pub fn web_live(&self) -> bool {
         #[cfg(feature = "cdp")]
         if self.picker.is_none()
-            && let Some(Body::Web(_)) = self.tabs.get(self.active).map(|t| &t.body)
+            && let Some(Body::Web(..)) = self.tabs.get(self.active).map(|t| &t.body)
         {
             return true;
         }
@@ -985,10 +1068,14 @@ impl App {
     pub fn poll_web(&mut self) -> bool {
         let mut dirty = false;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
-            let Body::Web(web) = &mut tab.body else {
+            let Body::Web(web, _) = &mut tab.body else {
                 continue;
             };
-            web.set_paused(i != self.active || self.picker.is_some());
+            let hidden = i != self.active || self.picker.is_some();
+            if hidden || self.tree_focus {
+                web.release();
+            }
+            web.set_paused(hidden);
             if !web.paused() {
                 let (fresh, error) = web.poll();
                 if let Some(err) = error {
@@ -1005,7 +1092,7 @@ impl App {
     #[cfg(feature = "cdp")]
     pub fn active_web(&mut self) -> Option<&mut WebView> {
         match &mut self.tabs.get_mut(self.active)?.body {
-            Body::Web(web) if self.picker.is_none() => Some(web),
+            Body::Web(web, _) if self.picker.is_none() => Some(web),
             _ => None,
         }
     }
@@ -1013,53 +1100,204 @@ impl App {
     /// With `--mode pixel`, the active HTML tab opens as a live page.
     #[cfg(feature = "cdp")]
     fn auto_web(&mut self) {
-        let rich_html = (self.tabs.get(self.active))
-            .is_some_and(|t| matches!(&t.body, Body::Html(state) if is_html(state)));
+        let rich_html = (self.tabs.get(self.active)).is_some_and(|t| {
+            !t.manual_rich
+                && t.failed.is_none()
+                && self.pending(t).is_none()
+                && matches!(&t.body, Body::Html(state) if is_html(state))
+        });
         if self.prefer_web && self.web_available() && rich_html {
             self.toggle_web();
         }
     }
 
-    /// `F6`: an HTML tab's rich view becomes a live page, and back. Markdown stays rich text.
+    #[cfg(feature = "cdp")]
+    fn pending(&self, tab: &Tab) -> Option<&WebJob> {
+        self.jobs
+            .iter()
+            .find(|j| j.tab == tab.id && j.generation == tab.generation && !j.cancel.is_cancelled())
+    }
+
+    #[cfg(feature = "cdp")]
+    fn cancel_web(&mut self, index: usize) -> bool {
+        let tab = &self.tabs[index];
+        let Some(job) = self.pending(tab) else {
+            return false;
+        };
+        job.cancel.cancel();
+        let stamp = job.stamp;
+        let tab = &mut self.tabs[index];
+        tab.failed = stamp;
+        tab.manual_rich = true;
+        self.status.clear();
+        true
+    }
+
+    #[cfg(feature = "cdp")]
+    pub fn stop_web(&mut self) {
+        for j in &self.jobs {
+            j.cancel.cancel();
+        }
+        for j in self.jobs.drain(..) {
+            let _ = j.worker.join();
+        }
+    }
+
+    #[cfg(feature = "cdp")]
+    fn start_web(
+        &mut self,
+        index: usize,
+        source: Source,
+        stamp: Option<FileStamp>,
+        reload: bool,
+    ) -> bool {
+        if self
+            .pending(&self.tabs[index])
+            .is_some_and(|j| j.stamp == stamp)
+        {
+            return false;
+        }
+        self.cancel_web(index);
+        self.next_id += 1;
+        let (req, limit, tx) = (self.next_id, self.max_bytes, self.input.0.clone());
+        let tab = &mut self.tabs[index];
+        let live = tab.take_web();
+        let cancel = live
+            .as_ref()
+            .map(|web| web.cancel.clone())
+            .unwrap_or_default();
+        let handle = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            let result = if let Some(mut web) = live {
+                web.session.reload_entry().map(|()| {
+                    web.source = source;
+                    web.reset_frame();
+                    web
+                })
+            } else {
+                WebView::open(source, limit, handle).map(Box::new)
+            };
+            let _ = tx.send(super::Input::Ready(req));
+            result
+        });
+        self.jobs.push(WebJob {
+            tab: tab.id,
+            generation: tab.generation,
+            req,
+            cancel,
+            stamp,
+            reload,
+            worker,
+        });
+        self.status = "Loading web page…  Esc cancel".into();
+        true
+    }
+
+    #[cfg(feature = "cdp")]
+    pub fn finish_web(&mut self, req: u64) -> bool {
+        let Some(i) = self.jobs.iter().position(|j| j.req == req) else {
+            return false;
+        };
+        let job = self.jobs.swap_remove(i);
+        let result = job.worker.join().expect("web worker panicked");
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| t.id == job.tab && t.generation == job.generation)
+        else {
+            return false;
+        };
+        if job.cancel.is_cancelled() {
+            return false;
+        }
+        let visible = index == self.active;
+        let message = match result {
+            Ok(web) => {
+                if job.reload {
+                    let mut new = self.body(web.source.clone(), web.source.path.is_some());
+                    let tab = &mut self.tabs[index];
+                    carry_position(&tab.body, &mut new);
+                    tab.body = new;
+                    tab.stamp = job.stamp;
+                    tab.generation += 1;
+                }
+                let tab = &mut self.tabs[index];
+                tab.failed = None;
+                tab.manual_rich = false;
+                if let Body::Html(rich) =
+                    std::mem::replace(&mut tab.body, Body::Message(String::new()))
+                {
+                    tab.body = Body::Web(web, rich);
+                }
+                String::new()
+            }
+            Err(err) => {
+                self.tabs[index].failed = job.stamp;
+                self.tabs[index].manual_rich = true;
+                sanitize_terminal_inline(&format!("{err:#}")).into_owned()
+            }
+        };
+        if visible {
+            self.status = message;
+        }
+        visible
+    }
+
     #[cfg(feature = "cdp")]
     fn toggle_web(&mut self) {
         let index = self.active;
-        let Some(tab) = self.tabs.get(index) else {
+        if self.cancel_web(index) {
             return;
-        };
-        let is_file = tab.path.is_some();
-        let source = match &tab.body {
-            Body::Web(web) => {
-                let source = web.source.clone();
-                self.tabs[index].body = self.body(source, is_file);
-                return;
-            }
-            Body::Html(state) if is_html(state) && self.web_available() => {
-                let bytes = state.raw_html().as_bytes().to_vec();
-                let mut source = Source::new(Some(tab.title.clone()), bytes, Some(FileKind::Html));
-                if let Some(path) = &tab.path {
-                    source = source.with_path(path.clone());
-                    source.base_dir = path.parent().map(Path::to_path_buf);
-                }
-                source
-            }
-            Body::Html(state) if is_html(state) => {
-                self.status = "the live page needs a Kitty, Sixel or iTerm2 terminal".into();
-                return;
-            }
-            _ => return,
-        };
-        match WebView::open(source, self.max_bytes) {
-            Ok(web) => self.tabs[index].body = Body::Web(Box::new(web)),
-            Err(err) => self.status = sanitize_terminal_inline(&format!("{err:#}")).into(),
         }
+        let available = self.web_available();
+        let tab = &mut self.tabs[index];
+        if let Some(mut web) = tab.take_web() {
+            tab.manual_rich = true;
+            if let Err(err) = web.session.shutdown() {
+                self.status = sanitize_terminal_inline(&format!("{err:#}")).into();
+            }
+            return;
+        }
+        let Body::Html(state) = &tab.body else { return };
+        if !is_html(state) {
+            return;
+        }
+        if !available {
+            self.status = "the live page needs a Kitty, Sixel or iTerm2 terminal".into();
+            return;
+        }
+        let mut source = Source::new(
+            Some(tab.title.clone()),
+            state.raw_html().as_bytes().to_vec(),
+            Some(FileKind::Html),
+        );
+        if let Some(path) = &tab.path {
+            source = source.with_path(path.clone());
+            source.base_dir = path.parent().map(Path::to_path_buf);
+        }
+        let stamp = tab.stamp;
+        self.start_web(index, source, stamp, false);
     }
 
     /// Sends input to the visible live page; false when the viewer handles it as usual (popup
     /// open, file browser focused, pointer outside the page).
     #[cfg(feature = "cdp")]
     fn web_event(&mut self, event: &Event) -> bool {
-        let (content, cell_px) = (self.hits.content, self.caps.cell_px);
+        if self.picker.is_none()
+            && let Event::Key(key) = event
+            && key.kind != KeyEventKind::Release
+            && key.code == KeyCode::Esc
+            && self.active < self.tabs.len()
+            && self.cancel_web(self.active)
+        {
+            return true;
+        }
+        if matches!(event, Event::FocusLost)
+            && let Some(web) = self.active_web()
+        {
+            web.release();
+        }
+
         let (tree_focus, dividing) = (self.tree_focus, self.divider.is_dragging());
         let Some(web) = self.active_web() else {
             return false;
@@ -1079,9 +1317,13 @@ impl App {
                 true
             }
             Event::Mouse(mouse)
-                if !dividing && content.contains(Position::new(mouse.column, mouse.row)) =>
+                if (matches!(mouse.kind, MouseEventKind::Up(_)) && web.captured())
+                    || (!dividing
+                        && web
+                            .canvas_rect()
+                            .contains(Position::new(mouse.column, mouse.row))) =>
             {
-                web.mouse(*mouse, content, cell_px);
+                web.mouse(*mouse);
                 if matches!(mouse.kind, MouseEventKind::Down(_)) {
                     self.tree_focus = false;
                 }
@@ -1111,11 +1353,7 @@ impl App {
             }
             // stdin has no file to re-read: the page reloads its own text.
             Chrome::Reload => {
-                if !self.reload(self.active, true)
-                    && let Some(web) = self.active_web()
-                {
-                    let _ = web.session.reload();
-                }
+                self.reload(self.active, true);
             }
             Chrome::Browser => {
                 let path = self.tabs.get(self.active).and_then(|t| t.path.clone());
@@ -1128,6 +1366,23 @@ impl App {
 /// Whether a rich view shows HTML (not Markdown).
 pub fn is_html(state: &HtmlPreviewState) -> bool {
     state.session.source_kind() == SourceKind::Html
+}
+
+#[cfg(feature = "cdp")]
+impl Tab {
+    fn take_web(&mut self) -> Option<Box<WebView>> {
+        if !matches!(self.body, Body::Web(..)) {
+            return None;
+        }
+        let Body::Web(mut web, rich) =
+            std::mem::replace(&mut self.body, Body::Message(String::new()))
+        else {
+            unreachable!()
+        };
+        web.release();
+        self.body = Body::Html(rich);
+        Some(web)
+    }
 }
 
 impl Body {
@@ -1220,13 +1475,15 @@ impl Visual {
             ..caps
         };
         let key = format!(
-            "preview:{}:{page}:{}:{}x{}:{}:{:?}",
+            "preview:{}:{page}:{}:{}x{}:{}:{:?}:{:?}:{}",
             self.id,
             self.state.zoom_pct,
             area.width,
             area.height,
             caps.protocol.label(),
-            bg
+            bg,
+            caps.cell_px,
+            caps.cell_px_exact
         );
         if self.rendered.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
@@ -1487,5 +1744,58 @@ impl Tree {
         }
         self.entries = entries;
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+    }
+}
+
+#[cfg(all(test, feature = "cdp"))]
+mod web_tests {
+    use super::*;
+    use crate::cli::Cli;
+    use clap::Parser;
+
+    #[test]
+    fn cancelled_and_stale_web_jobs_cannot_commit_or_retry_a_failed_stamp() {
+        let mut app = App::new(&Cli::try_parse_from(["preview"]).unwrap().tui).unwrap();
+        app.open_piped(
+            Source::new(None, b"<p>old".to_vec(), Some(FileKind::Html)),
+            None,
+        );
+        let stamp = Some(FileStamp {
+            len: 12,
+            modified: None,
+        });
+        let job = |req, generation| WebJob {
+            tab: app.tabs[0].id,
+            generation,
+            req,
+            stamp,
+            reload: true,
+            cancel: Default::default(),
+            worker: std::thread::spawn(|| anyhow::bail!("failed load")),
+        };
+        app.jobs = vec![job(42, 0), job(43, 1)];
+        assert!(!app.finish_web(43));
+        assert!(!app.finish_web(99));
+        let source = Source::new(None, b"new".to_vec(), Some(FileKind::Html));
+        assert!(!app.start_web(0, source, stamp, true));
+        app.handle_event(Event::Key(KeyCode::Esc.into()));
+        assert!(app.jobs[0].cancel.is_cancelled());
+        assert!(!app.finish_web(42));
+        assert_eq!(app.tabs[0].generation, 0);
+        let tab = app.tabs[0].id;
+        app.jobs.push(WebJob {
+            tab,
+            generation: 0,
+            req: 44,
+            stamp,
+            reload: true,
+            cancel: Default::default(),
+            worker: std::thread::spawn(|| anyhow::bail!("failed load")),
+        });
+        assert!(app.finish_web(44));
+        assert_eq!(app.tabs[0].failed, stamp);
+        assert_eq!(app.tabs[0].stamp, None);
+        assert!(matches!(&app.tabs[0].body,Body::Html(state) if state.raw_html()=="<p>old"));
+        assert!(app.status.contains("failed load"));
     }
 }

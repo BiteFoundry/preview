@@ -11,21 +11,16 @@ mod worker;
 use std::borrow::Cow;
 use std::io::{self, BufWriter, IsTerminal, Stdout, Write};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use bitefoundry_media::pixel_layer::{
-    PixelLayerTracker, clamp_pixel_rect_above_status, cleanup_kitty_graphics_with_passthrough,
-    delete_kitty_image_with_passthrough, flush_kitty_cleanup_if_used, mark_always_update_rects,
-    parse_pixel_key, reconcile_and_emit_pixels, was_global_kitty_used,
-};
 use bitefoundry_media::{
-    ActivePixelGraphic, KITTY_BAND_ID_BASE, KITTY_PREVIEW_IMAGE_ID, TerminalGraphicsCaps,
-    TerminalImageProtocol, probe_terminal_graphics_caps_cli_with_passthrough,
-    refresh_cell_pixel_size_with_passthrough, write_tmux_passthrough,
+    ActivePixelGraphic, KittyImageIds, PixelLayerTracker, TerminalGraphicsCaps,
+    clamp_pixel_rect_above_status, flush_and_reset_always_update, mark_always_update_rects,
+    parse_pixel_key, probe_terminal_graphics_caps_cli_with_passthrough,
+    reconcile_and_emit_pixels_with_options, refresh_cell_pixel_size_with_passthrough,
 };
 use bitefoundry_theme::{
     DEFAULT_OSC11_TIMEOUT, discover_app_themes, discover_themes, is_no_color_env,
@@ -33,27 +28,52 @@ use bitefoundry_theme::{
 };
 use bitefoundry_tui_chrome::{
     EventReader, FramePacer, SafeCursorBackend, SyncGuard, TerminalGuard, TerminalOptions,
-    earliest_deadline, install_panic_hook, is_safe_terminal_area, open_resilient_terminal,
-    refresh_cell_px_paused, register_panic_cleanup, run_with_suspended_tui,
+    earliest_deadline, install_panic_hook, refresh_cell_px_paused, register_panic_cleanup,
+    run_with_suspended_tui,
 };
 use bitefoundry_tui_preview::PixelLayerPlacement;
 use crossterm::event::{self, Event};
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
+use ratatui::{Terminal, Viewport};
 
 use crate::cli::{Mode, TuiArgs};
 use app::App;
 
 type Term = Terminal<SafeCursorBackend<CrosstermBackend<BufWriter<Stdout>>>>;
-type Events = (EventReader, Receiver<Event>);
+pub enum Input {
+    Terminal(Event),
+    #[cfg(feature = "cdp")]
+    Ready(u64),
+}
 
-/// Set once graphics are probed so the panic hook can clean up through tmux.
-static PASSTHROUGH: AtomicBool = AtomicBool::new(false);
-/// Kitty images the last HTML frame placed (IDs `KITTY_PREVIEW_IMAGE_ID..` + this count).
-static PREV_HTML_KITTY_COUNT: AtomicU32 = AtomicU32::new(0);
-/// Kitty bands a live page placed (IDs `KITTY_BAND_ID_BASE..` + this count).
-static PREV_WEB_KITTY_BAND_COUNT: AtomicU32 = AtomicU32::new(0);
+// The panic hook only accepts a function pointer.
+static KITTY: Mutex<Option<KittyImageIds>> = Mutex::new(None);
+
+fn safe_rect(cols: u16, rows: u16) -> Rect {
+    Rect::new(0, 0, cols, rows.min(u16::MAX / cols.max(1)))
+}
+
+fn fixed_terminal<B: Backend>(backend: B) -> Result<Terminal<B>, B::Error> {
+    let size = backend.size()?;
+    let area = safe_rect(size.width, size.height);
+    let mut terminal = Terminal::with_options(
+        backend,
+        ratatui::TerminalOptions {
+            viewport: Viewport::Fixed(area),
+        },
+    )?;
+    terminal.resize(area)?;
+    Ok(terminal)
+}
+
+fn resize<B: Backend>(terminal: &mut Terminal<B>, cols: u16, rows: u16) -> Result<(), B::Error> {
+    let area = safe_rect(cols, rows);
+    if terminal.get_frame().area() != area {
+        terminal.resize(area)?;
+    }
+    Ok(())
+}
 
 pub fn run(args: TuiArgs) -> Result<()> {
     let text_mode = args.text_ui || args.mode == Mode::Text;
@@ -89,7 +109,7 @@ pub fn run(args: TuiArgs) -> Result<()> {
     } else {
         probe_terminal_graphics_caps_cli_with_passthrough(args.protocol.preference())
     };
-    PASSTHROUGH.store(passthrough, Ordering::Relaxed);
+    *KITTY.lock().unwrap() = Some(KittyImageIds::new(passthrough));
     // `<config>/preview-cli`, beside the shared `<config>/bitefoundry/themes`.
     let catalog = match shared_themes_dir().and_then(|d| Some(d.parent()?.parent()?.to_owned())) {
         Some(config) => discover_app_themes(&config.join("preview-cli")),
@@ -104,19 +124,26 @@ pub fn run(args: TuiArgs) -> Result<()> {
     app.set_graphics(caps, passthrough, text_mode);
     // Piped stdin is the document, so keys are read synchronously from the terminal instead.
     let events = if tty_input {
-        Some(EventReader::spawn_channel()?)
+        let tx = app.input.0.clone();
+        Some(EventReader::spawn(move |ev| {
+            tx.send(Input::Terminal(ev)).is_ok()
+        })?)
     } else {
         None
     };
 
-    let result = open_resilient_terminal(BufWriter::new(io::stdout()))
-        .map_err(anyhow::Error::from)
-        .and_then(|mut terminal| {
-            terminal.hide_cursor()?;
-            terminal.clear()?;
-            event_loop(&mut terminal, &mut app, &mut guard, events.as_ref())
-        });
+    let result = fixed_terminal(SafeCursorBackend::new(CrosstermBackend::new(
+        BufWriter::new(io::stdout()),
+    )))
+    .map_err(anyhow::Error::from)
+    .and_then(|mut terminal| {
+        terminal.hide_cursor()?;
+        terminal.clear()?;
+        event_loop(&mut terminal, &mut app, &mut guard, events.as_ref())
+    });
     drop(events);
+    #[cfg(feature = "cdp")]
+    app.stop_web();
     let _ = kitty_cleanup(&mut io::stdout());
     drop(guard);
     result
@@ -126,7 +153,7 @@ fn event_loop(
     terminal: &mut Term,
     app: &mut App,
     guard: &mut TerminalGuard,
-    events: Option<&Events>,
+    events: Option<&EventReader>,
 ) -> Result<()> {
     let mut tracker = PixelLayerTracker::default();
     // Where a live page's pixels are on screen.
@@ -152,26 +179,22 @@ fn event_loop(
         )
         .unwrap_or(app.next_watch_at);
         let timeout = deadline.saturating_duration_since(Instant::now());
-        let event = match events {
-            Some((_, rx)) => match rx.recv_timeout(timeout) {
-                Ok(event) => Some(event),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => bail!("terminal input closed"),
-            },
-            None => event::poll(timeout)?.then(event::read).transpose()?,
-        };
+        let event = next_input(events.is_some(), app, timeout)?;
         match event {
-            Some(Event::Resize(..)) => {
+            #[cfg(feature = "cdp")]
+            Some(Input::Ready(req)) => dirty |= app.finish_web(req),
+            Some(Input::Terminal(Event::Resize(w, h))) => {
+                resize(terminal, w, h)?;
                 let (caps, passthrough) = (&mut app.caps, app.passthrough);
                 match events {
-                    Some((reader, _)) => refresh_cell_px_paused(Some(reader), guard, || {
+                    Some(reader) => refresh_cell_px_paused(Some(reader), guard, || {
                         refresh_cell_pixel_size_with_passthrough(caps, passthrough)
                     }),
                     None => refresh_cell_pixel_size_with_passthrough(caps, passthrough),
                 };
                 dirty = true;
             }
-            Some(event) => {
+            Some(Input::Terminal(event)) => {
                 app.handle_event(event);
                 dirty = true;
             }
@@ -189,7 +212,7 @@ fn event_loop(
         }
         if let Some((name, bin, file)) = app.handoff.take() {
             let _ = kitty_cleanup(&mut io::stdout());
-            let status = run_with_suspended_tui(terminal, guard, events.map(|(r, _)| r), || {
+            let status = run_with_suspended_tui(terminal, guard, events, || {
                 preview_core::office::app_command(&bin, &file).status()
             });
             (tracker, web_shown) = (PixelLayerTracker::default(), None);
@@ -200,6 +223,37 @@ fn event_loop(
     Ok(())
 }
 
+fn next_input(channel: bool, app: &App, timeout: Duration) -> Result<Option<Input>> {
+    #[cfg(feature = "cdp")]
+    let waiting = !app.jobs.is_empty();
+    #[cfg(not(feature = "cdp"))]
+    let waiting = false;
+    if !channel && !waiting {
+        return Ok(event::poll(timeout)?
+            .then(event::read)
+            .transpose()?
+            .map(Input::Terminal));
+    }
+    let wait = if channel {
+        timeout
+    } else {
+        if let Ok(ready) = app.input.1.try_recv() {
+            return Ok(Some(ready));
+        }
+        if event::poll(Duration::ZERO)? {
+            return Ok(Some(Input::Terminal(event::read()?)));
+        }
+        timeout.min(Duration::from_millis(16))
+    };
+    match app.input.1.recv_timeout(wait) {
+        Ok(ev) => Ok(Some(ev)),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
+        Err(RecvTimeoutError::Disconnected) => bail!("terminal input closed"),
+    }
+}
+
+type WebSlot = (u64, Rect, TerminalGraphicsCaps);
+
 /// Draws one frame inside a synchronized update, erasing and emitting terminal pixel graphics
 /// around the cell flush. A live page's bands go out after the cells, never in the same frame as
 /// the tracker's placements (the view places none for it).
@@ -207,57 +261,54 @@ fn draw(
     terminal: &mut Term,
     app: &mut App,
     tracker: &mut PixelLayerTracker,
-    web_shown: &mut Option<(u64, Rect)>,
+    web_shown: &mut Option<WebSlot>,
 ) -> Result<()> {
-    let size = terminal.size()?;
-    if !is_safe_terminal_area(Rect::new(0, 0, size.width, size.height)) {
-        return Ok(());
-    }
-    terminal.autoresize()?;
+    let size = terminal.get_frame().area();
     let prefix = app.html_pixel_prefix();
     let active = active_for_view(tracker.active_placements(), prefix.as_deref());
     let mut placements = Vec::new();
     view::draw(&mut terminal.get_frame(), app, &active, &mut placements);
-    // HTML numbers its Kitty images from `KITTY_PREVIEW_IMAGE_ID` in placement order.
-    let html_kitty = placements
-        .iter()
-        .filter(|p| p.payload.is_some() && p.protocol == TerminalImageProtocol::Kitty)
-        .count();
     let (desired, deferred) = plan_graphics(placements, prefix.as_deref(), size.width, size.height);
-    let passthrough = app.passthrough;
     #[cfg(feature = "cdp")]
-    let web_slot = app
-        .active_web()
-        .is_some()
-        .then(|| (app.tabs[app.active].id, app.hits.content));
+    let web_slot = {
+        let (content, caps) = (app.hits.content, app.caps);
+        app.active_web()
+            .and_then(|web| {
+                web.prepare(content, &caps);
+                let rect = web.canvas_rect();
+                (!rect.is_empty()).then_some(rect)
+            })
+            .map(|rect| (app.tabs[app.active].id, rect, caps))
+    };
     #[cfg(not(feature = "cdp"))]
-    let web_slot: Option<(u64, Rect)> = None;
+    let web_slot: Option<WebSlot> = None;
     // The page moved, resized, switched tabs or went away: delete its bands and repaint its cells.
     let web_left = web_shown
         .filter(|old| Some(*old) != web_slot)
-        .map(|(_, rect)| rect);
+        .map(|(_, rect, _)| rect.intersection(size));
     let rendered = app.rendered_image();
     let sync = SyncGuard::begin()?;
-    reconcile_and_emit_pixels(
+    let _cleanup = CleanupOnPanic;
+    let mut owner = KITTY.lock().unwrap();
+    let ids = owner.as_mut().unwrap();
+    if web_left.is_some() {
+        ids.delete_bands(&mut io::stdout())?;
+    }
+    reconcile_and_emit_pixels_with_options(
         tracker,
         &mut io::stdout(),
         &desired,
         (size.width, size.height),
+        ids,
         |out, plan| {
             out.flush()?;
-            if passthrough && (plan.delete_kitty || plan.emit_desired) {
-                delete_owned_kitty(out)?;
-                PREV_HTML_KITTY_COUNT.store(html_kitty as u32, Ordering::Relaxed);
-            }
             if plan.erase_and_redraw {
                 mark_always_update_rects(terminal.current_buffer_mut(), &plan.erase_rects);
             }
             if let Some(old) = web_left {
-                let bands = PREV_WEB_KITTY_BAND_COUNT.swap(0, Ordering::Relaxed);
-                delete_web_bands(out, bands, passthrough)?;
                 mark_always_update_rects(terminal.current_buffer_mut(), &[old]);
             }
-            terminal.apply_buffer_with_cursor(None)?;
+            flush_and_reset_always_update(terminal, None)?;
             Ok(())
         },
         |idx, graphic| {
@@ -281,24 +332,17 @@ fn draw(
                     }
                 }
             };
-            if !passthrough {
-                return Some(payload);
-            }
-            let mut wrapped = Vec::with_capacity(payload.len() + 16);
-            write_tmux_passthrough(&mut wrapped, payload.as_bytes(), true).ok()?;
-            String::from_utf8(wrapped).ok().map(Cow::Owned)
+            Some(payload)
         },
     )?;
     #[cfg(feature = "cdp")]
-    if let (Some((_, rect)), caps) = (web_slot, app.caps)
+    if let (Some((_, _, caps)), passthrough) = (web_slot, app.passthrough)
         && let Some(web) = app.active_web()
     {
         if *web_shown != web_slot {
             web.invalidate();
         }
-        web.prepare(rect, &caps);
-        let bands = web.emit(&mut io::stdout(), caps.protocol, passthrough)?;
-        PREV_WEB_KITTY_BAND_COUNT.fetch_max(bands, Ordering::Relaxed);
+        web.emit(&mut io::stdout(), caps.protocol, passthrough, ids)?;
     }
     *web_shown = web_slot;
     sync.finish()?;
@@ -347,42 +391,28 @@ fn active_for_view(active: &[ActivePixelGraphic], prefix: Option<&str>) -> Vec<A
         .collect()
 }
 
-/// Deletes each Kitty image ID this process owns; inside tmux the global `d=A` would also
-/// clear other panes.
-fn delete_owned_kitty(out: &mut impl Write) -> io::Result<()> {
-    let count = PREV_HTML_KITTY_COUNT.load(Ordering::Relaxed).max(1);
-    for id in KITTY_PREVIEW_IMAGE_ID..KITTY_PREVIEW_IMAGE_ID + count {
-        delete_kitty_image_with_passthrough(out, id, true)?;
+// A panic during emission runs the hook before unwinding releases the owner lock.
+struct CleanupOnPanic;
+impl Drop for CleanupOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            panic_cleanup();
+        }
     }
-    Ok(())
 }
 
-/// Deletes a live page's Kitty bands by ID.
-fn delete_web_bands(out: &mut impl Write, count: u32, passthrough: bool) -> io::Result<()> {
-    for id in KITTY_BAND_ID_BASE..KITTY_BAND_ID_BASE + count {
-        delete_kitty_image_with_passthrough(out, id, passthrough)?;
-    }
-    Ok(())
-}
-
-/// Removes Kitty images this process placed; in tmux only our own image IDs are deleted.
 fn kitty_cleanup(out: &mut impl Write) -> io::Result<()> {
-    kitty_cleanup_with(out, PASSTHROUGH.load(Ordering::Relaxed))
-}
-
-fn kitty_cleanup_with(out: &mut impl Write, passthrough: bool) -> io::Result<()> {
-    delete_web_bands(
-        out,
-        PREV_WEB_KITTY_BAND_COUNT.swap(0, Ordering::Relaxed),
-        passthrough,
-    )?;
-    if !passthrough {
-        return flush_kitty_cleanup_if_used(out, false).map(drop);
+    let mut owner = match KITTY.try_lock() {
+        Ok(owner) => owner,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+    };
+    if let Some(ids) = owner.as_mut() {
+        ids.delete_bands(out)?;
+        ids.delete_previews(out)?;
+        out.flush()?;
     }
-    if PREV_HTML_KITTY_COUNT.load(Ordering::Relaxed) > 0 || was_global_kitty_used() {
-        delete_owned_kitty(out)?;
-    }
-    cleanup_kitty_graphics_with_passthrough(out, true)
+    Ok(())
 }
 
 fn panic_cleanup() {
@@ -1057,26 +1087,165 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cdp")]
+    #[test]
+    #[ignore = "requires local Edge/Chrome"]
+    fn live_web_completion_divider_reload_and_manual_rich_round_trip() {
+        let mut app = app();
+        let path = temp("live.html", b"<html>one</html>");
+        app.set_graphics(
+            bitefoundry_media::TerminalGraphicsCaps {
+                protocol: bitefoundry_media::TerminalImageProtocol::Kitty,
+                cell_px: (8, 16),
+                cell_px_exact: true,
+            },
+            false,
+            false,
+        );
+        app.open_path(&path, None);
+        let Body::Html(rich) = &mut app.tabs[0].body else {
+            panic!()
+        };
+        let mode = rich.toggle_mode();
+        rich.set_scroll_y(3);
+        let complete = |app: &mut App| {
+            let super::Input::Ready(req) =
+                app.input.1.recv_timeout(Duration::from_secs(30)).unwrap()
+            else {
+                panic!()
+            };
+            assert!(app.finish_web(req));
+            assert!(app.web_live(), "{}", app.status);
+        };
+        press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+        assert!(matches!(app.tabs[0].body, Body::Html(_)));
+        complete(&mut app);
+        app.show_tree = true;
+        screen(&mut app);
+        let x = app.hits.divider.x;
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, 3);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x - 4, 3);
+        assert_eq!(app.tree_width, 30);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x - 4, 3);
+        assert_eq!(app.tree_width, 26);
+        std::fs::write(&path, b"<html>changed</html>").unwrap();
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert_eq!(app.tabs[0].generation, 0);
+        assert!(!app.tick());
+        assert_eq!(app.jobs.len(), 1);
+        complete(&mut app);
+        assert_eq!(app.tabs[0].generation, 1);
+        press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+        let Body::Html(rich) = &app.tabs[0].body else {
+            panic!()
+        };
+        assert_eq!(rich.mode(), mode);
+        assert_eq!(rich.scroll_y(), 3);
+        assert!(rich.raw_html().contains("changed"));
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn tmux_cleanup_deletes_only_owned_kitty_ids() {
-        use std::sync::atomic::Ordering;
-        super::PREV_WEB_KITTY_BAND_COUNT.store(2, Ordering::Relaxed);
-        let mut out = Vec::new();
-        super::kitty_cleanup_with(&mut out, true).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(
-            text.contains("i=4300") && text.contains("i=4301"),
-            "{text:?}"
-        );
-        assert!(!text.contains("d=A") && !text.contains("d=a"), "{text:?}");
+        use bitefoundry_media::*;
+        for passthrough in [false, true] {
+            let mut ids = KittyImageIds::new(passthrough);
+            let geom = CanvasBandGeom {
+                origin_col: 0,
+                origin_row: 0,
+                cols: 1,
+                rows: 5,
+                px_w: 1,
+                cell_h: 1,
+            };
+            emit_kitty_dirty_bands_with_options(
+                &mut Vec::new(),
+                &[0; 20],
+                &mut vec![],
+                geom,
+                &mut ids,
+            )
+            .unwrap();
+            let mut out = vec![];
+            ids.delete_bands(&mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            for i in 0..2 {
+                assert!(text.contains(&format!("i={}", ids.band_id(i))));
+            }
+            assert!(!text.contains("d=A") && !text.contains("d=a"));
+            assert_eq!(text.contains("tmux;"), passthrough);
+            let mut out = vec![];
+            ids.delete_bands(&mut out).unwrap();
+            assert!(out.is_empty());
+        }
+    }
 
-        super::PREV_WEB_KITTY_BAND_COUNT.store(2, Ordering::Relaxed);
-        let mut direct = Vec::new();
-        super::kitty_cleanup_with(&mut direct, false).unwrap();
-        let direct = String::from_utf8(direct).unwrap();
+    #[test]
+    fn kitty_to_sixel_retires_only_owned_slots_once() {
+        use bitefoundry_media::*;
+        use std::borrow::Cow;
+        let mut tracker = PixelLayerTracker::default();
+        let mut ids = KittyImageIds::new(false);
+        let owned = ids.preview_id(0);
+        let mut frame = |key: &str, protocol, payload: &'static str| {
+            let mut buf = Vec::new();
+            let item = ActivePixelGraphic::new(
+                key.to_owned(),
+                super::Rect::new(0, 1, 2, 2),
+                protocol,
+                payload.len(),
+            );
+            reconcile_and_emit_pixels_with_options(
+                &mut tracker,
+                &mut buf,
+                &[item],
+                (80, 20),
+                &mut ids,
+                |_, _| Ok(()),
+                |_, _| Some(Cow::Borrowed(payload)),
+            )
+            .unwrap();
+            String::from_utf8(buf).unwrap()
+        };
         assert!(
-            direct.contains("i=4300") && direct.contains("i=4301"),
-            "{direct:?}"
+            frame("a", TerminalImageProtocol::Kitty, "\x1b_Gi=4242;data\x1b\\")
+                .contains(&format!("i={owned}"))
         );
+        let switched = frame("b", TerminalImageProtocol::Sixel, "data");
+        assert_eq!(switched.matches(&format!("i={owned}")).count(), 1);
+        assert!(!switched.contains("d=A"));
+        assert!(!frame("c", TerminalImageProtocol::Sixel, "new").contains("\x1b_G"));
+    }
+
+    #[test]
+    fn fixed_viewport_survives_large_and_empty_content_resizes() {
+        let mut app = app();
+        app.open_piped(
+            Source::new(None, b"hello".to_vec(), Some(FileKind::Text)),
+            None,
+        );
+        let mut term = super::fixed_terminal(TestBackend::new(80, 20)).unwrap();
+        for (w, h, rows) in [(80, 20, 20), (400, 170, 163), (70, 2, 2), (80, 20, 20)] {
+            term.backend_mut().resize(w, h);
+            super::resize(&mut term, w, h).unwrap();
+            assert_eq!(term.get_frame().area().height, rows);
+            let mut pixels = vec![];
+            view::draw(&mut term.get_frame(), &mut app, &[], &mut pixels);
+            assert_eq!(app.hits.content.height, rows - 2);
+            if rows == 2 {
+                assert!(app.hits.text.is_empty() && pixels.is_empty());
+            }
+            let area = term.get_frame().area();
+            super::mark_always_update_rects(term.current_buffer_mut(), &[area]);
+            super::flush_and_reset_always_update(&mut term, None).unwrap();
+            view::draw(&mut term.get_frame(), &mut app, &[], &mut pixels);
+            // Clear only the physical test backend. Any spurious second-frame writes now show up.
+            super::Backend::clear(term.backend_mut()).unwrap();
+            super::flush_and_reset_always_update(&mut term, None).unwrap();
+            term.backend()
+                .assert_buffer(&ratatui::buffer::Buffer::empty(super::Rect::new(
+                    0, 0, w, h,
+                )));
+        }
     }
 }
