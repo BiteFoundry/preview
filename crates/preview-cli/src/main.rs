@@ -7,17 +7,25 @@
 mod cli;
 #[cfg(feature = "mcp")]
 mod mcp;
+#[cfg(feature = "office")]
+mod office_text;
 mod output;
 #[cfg(feature = "tui")]
 mod tui;
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::Parser;
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
     let cli = cli::Cli::parse();
-    match cli.command {
+    let json = match &cli.command {
+        Some(cli::Command::Info(args)) => args.json,
+        Some(cli::Command::Text(args)) => args.json,
+        _ => false,
+    };
+    let result = match cli.command {
         Some(cli::Command::Cat(args)) => output::cat(&args),
         Some(cli::Command::Info(args)) => output::info(&args),
         Some(cli::Command::Text(args)) => output::text(&args),
@@ -26,8 +34,22 @@ fn main() -> anyhow::Result<()> {
         #[cfg(feature = "tui")]
         None => tui::run(cli.tui),
         #[cfg(not(feature = "tui"))]
-        None => anyhow::bail!("this build has no TUI; use a subcommand (see --help)"),
+        None => Err(anyhow::anyhow!(
+            "this build has no TUI; use a subcommand (see --help)"
+        )),
+    };
+    if let Err(err) = result {
+        if json {
+            eprintln!(
+                "{}",
+                serde_json::json!({"ok": false, "error": format!("{err:#}")})
+            );
+        } else {
+            eprintln!("Error: {err:#}");
+        }
+        return ExitCode::from(1);
     }
+    ExitCode::SUCCESS
 }
 
 #[cfg(feature = "mcp")]

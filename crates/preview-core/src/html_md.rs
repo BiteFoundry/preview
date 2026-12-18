@@ -1,8 +1,8 @@
 //! HTML and Markdown rendering, heading outlines and plain-text extraction.
 
 use bitefoundry_html::{
-    DomDocument, DomNodeId, HtmlTheme, RenderedHtml, markdown_to_html_document, render_dom,
-    render_markdown_document,
+    DomDocument, DomNodeId, GraphicKind, HtmlTheme, RenderedHtml, markdown_to_html_document,
+    render_dom, render_html_plain_text, render_markdown_document, render_markdown_plain_text,
 };
 use bitefoundry_runtime::safe_text::sanitize_terminal_inline;
 
@@ -17,16 +17,47 @@ pub fn render(kind: FileKind, raw: &str, width: u16, theme: &HtmlTheme) -> Rende
     }
 }
 
-/// The rendered document as plain text, one wrapped line per line.
-pub fn rendered_text(kind: FileKind, raw: &str, width: u16) -> String {
-    let rendered = render(kind, raw, width, &HtmlTheme::no_color());
-    let mut out = String::new();
-    for line in &rendered.lines {
-        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        out.push_str(text.trim_end());
-        out.push('\n');
+/// Visible DOM text without terminal decorations or width-dependent line breaks.
+pub fn rendered_text(kind: FileKind, raw: &str, _width: u16) -> String {
+    if kind == FileKind::Markdown {
+        render_markdown_plain_text(raw)
+    } else {
+        render_html_plain_text(raw)
     }
-    out
+}
+
+/// Wrapped terminal output for `cat`. Replace slots from the end so earlier indices stay valid.
+pub fn render_for_cat(
+    kind: FileKind,
+    raw: &str,
+    width: u16,
+    theme: Option<&HtmlTheme>,
+) -> RenderedHtml {
+    let mut doc = render(kind, raw, width, theme.unwrap_or(&HtmlTheme::no_color()));
+    for graphic in doc.graphics.drain(..).rev() {
+        let alt = graphic
+            .alt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(match graphic.kind {
+                GraphicKind::InlineSvg => "[SVG]",
+                GraphicKind::Canvas2d => "[Canvas]",
+                GraphicKind::DataImage => "[Image]",
+            });
+        let start = graphic.line_start;
+        doc.lines.splice(
+            start..start + graphic.line_count,
+            [sanitize_terminal_inline(alt).into_owned().into()],
+        );
+    }
+    while doc
+        .lines
+        .last()
+        .is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty()))
+    {
+        doc.lines.pop();
+    }
+    doc
 }
 
 /// Visible `h1`–`h6` headings in document order.

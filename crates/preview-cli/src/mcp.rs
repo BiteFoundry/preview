@@ -1,5 +1,6 @@
 //! Read-only MCP server over stdio: `preview mcp [--root DIR]`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -7,7 +8,7 @@ use anyhow::Context as _;
 use base64::Engine as _;
 use bitefoundry_mcp::{
     Args, BoxFuture, McpError, McpHandler, McpServerConfig, McpToolDef, ReadOnlyPolicy,
-    ToolCallOutput,
+    ToolCallOutput, ToolCallResponse,
 };
 use bitefoundry_runtime::path_scope::{PathScope, check_unlinked};
 use bitefoundry_runtime::safe_text::sanitize_terminal_text;
@@ -21,7 +22,8 @@ use crate::output::capture_html;
 #[cfg(feature = "cdp")]
 use preview_cdp::{CancelHandle, NetworkPolicy};
 
-/// Largest PNG `render_page` returns; its base64 stays well inside the output budget.
+const MAX_OUTPUT_CHARS: usize = 6_000_000;
+/// Largest PNG returned in an image content block.
 const MAX_PNG_BYTES: usize = 4 << 20;
 
 #[cfg(feature = "cdp")]
@@ -38,7 +40,7 @@ pub fn config() -> McpServerConfig {
     McpServerConfig::new("preview", env!("CARGO_PKG_VERSION"))
         .with_read_only(true)
         .with_read_only_policy(ReadOnlyPolicy::HideFromListAndReject)
-        .with_max_output_chars(6_000_000)
+        .with_max_output_chars(MAX_OUTPUT_CHARS)
 }
 
 /// Serves until stdin closes. `root` defaults to the current directory.
@@ -84,6 +86,18 @@ impl McpHandler for Handler {
         name: &'a str,
         args: Value,
     ) -> BoxFuture<'a, Result<ToolCallOutput, McpError>> {
+        Box::pin(async move {
+            self.call_tool_response(name, args)
+                .await
+                .map(ToolCallResponse::into_output)
+        })
+    }
+
+    fn call_tool_response<'a>(
+        &'a self,
+        name: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<ToolCallResponse, McpError>> {
         let (scope, tool) = (self.scope.clone(), name.to_owned());
         Box::pin(async move {
             // A dropped (cancelled) call kills the capture browser instead of leaving it running.
@@ -123,23 +137,31 @@ impl Scope {
         name: &str,
         args: &Value,
         #[cfg(feature = "cdp")] cancel: &CancelHandle,
-    ) -> Result<ToolCallOutput, McpError> {
+    ) -> Result<ToolCallResponse, McpError> {
         let args = Args::new(args)?;
         let result = match name {
             "inspect_file" => self.inspect_file(&args),
             "read_text" => self.read_text(&args),
             "search_file" => self.search_file(&args),
-            "render_page" => self.render_page(
+            "render_page" => match self.render_page(
                 &args,
                 #[cfg(feature = "cdp")]
                 cancel,
-            ),
+            ) {
+                Ok((meta, encoded)) => {
+                    return Ok(
+                        ToolCallResponse::from(ToolCallOutput::json_structured(&meta)?)
+                            .with_image("image/png", encoded),
+                    );
+                }
+                Err(err) => Err(err),
+            },
             "list_dir" => self.list_dir(&args),
             other => return Err(McpError::unknown_tool(other)),
         };
         match result {
-            Ok(value) => ToolCallOutput::json(&value),
-            Err(err) => Ok(ToolCallOutput::error(format!("{err:#}"))),
+            Ok(value) => Ok(ToolCallOutput::json_structured(&value)?.into()),
+            Err(err) => Ok(ToolCallOutput::coded_error("tool_error", &format!("{err:#}")).into()),
         }
     }
 
@@ -172,12 +194,35 @@ impl Scope {
         args.reject_unknown(&["path", "outline_offset", "max_outline", "password"])?;
         let (path, password) = (args.required_str("path")?, password(args)?);
         let offset = args.optional_usize("outline_offset")?.unwrap_or(0);
-        let max = args.bounded_usize("max_outline", 200, 1, usize::MAX)?;
-        let mut info = self.load(&path)?.info(&password)?;
+        let max = positive(args, "max_outline", 200)?;
+        let source = self.load(&path)?;
+        let mut info = source.info(&password)?;
         let total = info.outline.len();
-        info.outline = info.outline.into_iter().skip(offset).take(max).collect();
-        let next = offset.saturating_add(info.outline.len());
-        let mut value = serde_json::to_value(&info)?;
+        let outline = std::mem::take(&mut info.outline);
+        let mut value = crate::output::info_value(&source, &info, DEFAULT_MAX_BYTES)?;
+        value["truncated"] = json!(false);
+        let mut overhead = value.to_string().chars().count();
+        if offset < total {
+            overhead += format!(r#","outline":[],"next_outline_offset":{total}"#).len();
+        }
+        anyhow::ensure!(
+            overhead <= MAX_OUTPUT_CHARS,
+            "metadata exceeds the MCP output budget"
+        );
+        let mut page = Items::new(overhead);
+        for item in outline.into_iter().skip(offset).take(max) {
+            if !page.push(serde_json::to_value(item)?) {
+                break;
+            }
+        }
+        let next = offset + page.items.len();
+        anyhow::ensure!(
+            next > offset || next >= total,
+            "outline item exceeds the MCP output budget"
+        );
+        if !page.items.is_empty() {
+            value["outline"] = Value::Array(page.items);
+        }
         value["truncated"] = json!(next < total);
         if next < total {
             value["next_outline_offset"] = json!(next);
@@ -194,13 +239,38 @@ impl Scope {
             .map_err(McpError::invalid_params)?
             .map(|range| (range.first, range.last));
         let offset = args.optional_usize("offset")?.unwrap_or(0);
-        let max = args.bounded_usize("max_chars", 32_000, 1, usize::MAX)?;
+        let max = positive(args, "max_chars", 32_000)?.min(MAX_OUTPUT_CHARS);
         let source = self.load(&path)?;
-        let text = source.extract_text(&password, pages, 100, offset.saturating_add(max))?;
-        let chunk: String = text.text.chars().skip(offset).collect();
-        let mut value = json!({ "text": chunk, "truncated": text.truncated });
+        let mut text = match source.kind {
+            #[cfg(feature = "office")]
+            FileKind::Office => {
+                crate::office_text::office_text_page(&source, DEFAULT_MAX_BYTES, offset, max)?
+            }
+            #[cfg(not(feature = "office"))]
+            FileKind::Office => anyhow::bail!(crate::output::OFFICE_REQUIRED),
+            _ => source.extract_text_page(&password, pages, offset, max)?,
+        };
+        // The only JSON escapes left after terminal sanitization cost two characters.
+        let envelope = json!({"text":"","truncated":true,"next_offset":usize::MAX});
+        let mut budget = MAX_OUTPUT_CHARS - envelope.to_string().len();
+        let mut count = 0;
+        for (index, ch) in text.text.char_indices() {
+            let cost = if matches!(ch, '"' | '\\' | '\n' | '\t') {
+                2
+            } else {
+                1
+            };
+            if cost > budget {
+                text.text.truncate(index);
+                text.truncated = true;
+                break;
+            }
+            budget -= cost;
+            count += 1;
+        }
+        let mut value = serde_json::to_value(&text)?;
         if text.truncated {
-            value["next_offset"] = json!(offset + max);
+            value["next_offset"] = json!(offset + count);
         }
         Ok(value)
     }
@@ -210,59 +280,48 @@ impl Scope {
         let (path, password) = (args.required_str("path")?, password(args)?);
         let query = args.required_str("query")?;
         let case_sensitive = args.optional_bool("case_sensitive")?.unwrap_or(false);
-        let max = args.bounded_usize("max_matches", 100, 1, usize::MAX)?;
+        let max = positive(args, "max_matches", 100)?;
         let source = self.load(&path)?;
-        // PDF text is searched page by page so each match carries its page.
-        let blocks: Vec<(Option<usize>, String)> = if source.kind == FileKind::Pdf {
-            let doc = pdf::open_pdf(source.bytes.clone(), &password)?;
-            (0..doc.pages().len())
-                .map(|i| Ok((Some(i + 1), pdf::extract_text(&doc, i)?)))
-                .collect::<anyhow::Result<_>>()?
-        } else {
-            vec![(
-                None,
-                source.extract_text(&password, None, 100, usize::MAX)?.text,
-            )]
-        };
-        let needle = if case_sensitive {
-            query.clone()
-        } else {
-            query.to_lowercase()
-        };
-        let mut matches = Vec::new();
-        let mut truncated = false;
-        'search: for (page, text) in &blocks {
-            for (i, line) in sanitize_terminal_text(text).lines().enumerate() {
-                let hay = if case_sensitive {
-                    line.to_owned()
-                } else {
-                    line.to_lowercase()
-                };
-                if !hay.contains(&needle) {
-                    continue;
-                }
-                if matches.len() == max {
-                    truncated = true;
-                    break 'search;
-                }
-                let mut hit = json!({ "line": i + 1, "text": line });
-                if let Some(page) = page {
-                    hit["page"] = json!(page);
-                }
-                matches.push(hit);
+        let (matches, truncated) = if source.kind == FileKind::Office {
+            #[cfg(feature = "office")]
+            {
+                crate::office_text::search_office_lines(
+                    &source,
+                    DEFAULT_MAX_BYTES,
+                    &query,
+                    case_sensitive,
+                    max,
+                )?
             }
-        }
-        Ok(json!({ "matches": matches, "truncated": truncated }))
+            #[cfg(not(feature = "office"))]
+            anyhow::bail!(crate::output::OFFICE_REQUIRED)
+        } else {
+            let mut search = LineSearch::new(&query, case_sensitive, max);
+            if source.kind == FileKind::Pdf {
+                let doc = pdf::open_pdf(source.bytes.clone(), &password)?;
+                for i in 0..doc.pages().len() {
+                    if !search.scan(&pdf::extract_text(&doc, i)?, Some(i + 1)) {
+                        break;
+                    }
+                }
+            } else {
+                search.scan(&source.document_text()?, None);
+            }
+            search.finish()
+        };
+        let mut value = json!({ "truncated": truncated });
+        value["matches"] = Value::Array(matches);
+        Ok(value)
     }
 
     fn render_page(
         &self,
         args: &Args,
         #[cfg(feature = "cdp")] cancel: &CancelHandle,
-    ) -> anyhow::Result<Value> {
+    ) -> anyhow::Result<(Value, String)> {
         args.reject_unknown(&["path", "page", "dpi", "password"])?;
         let (path, password) = (args.required_str("path")?, password(args)?);
-        let page = args.bounded_usize("page", 1, 1, usize::MAX)?;
+        let page = positive(args, "page", 1)?;
         let dpi = match args.get("dpi") {
             None | Some(Value::Null) => DEFAULT_DPI,
             Some(value) => value
@@ -293,46 +352,146 @@ impl Scope {
             "PNG is {} bytes, over the {MAX_PNG_BYTES}-byte limit: retry with a lower dpi",
             png.len()
         );
-        Ok(json!({
-            "mime_type": "image/png",
-            "width": width,
-            "height": height,
-            "png_base64": base64::engine::general_purpose::STANDARD.encode(png),
-        }))
+        let meta = json!({ "mime_type": "image/png", "width": width, "height": height });
+        Ok((meta, base64::engine::general_purpose::STANDARD.encode(png)))
     }
 
     fn list_dir(&self, args: &Args) -> anyhow::Result<Value> {
         args.reject_unknown(&["path", "show_hidden", "max_entries"])?;
         let path = args.optional_str("path")?.unwrap_or_else(|| ".".into());
         let show_hidden = args.optional_bool("show_hidden")?.unwrap_or(false);
-        let max = args.bounded_usize("max_entries", 200, 1, usize::MAX)?;
+        let max = positive(args, "max_entries", 200)?;
         let dir = self.resolve(&path)?;
-        let mut entries: Vec<_> = std::fs::read_dir(&dir)?
-            .flatten()
-            .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry))
-            .filter(|(name, _)| show_hidden || !name.starts_with('.'))
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let truncated = entries.len() > max;
-        let entries: Vec<Value> = (entries.into_iter().take(max))
-            .map(|(name, entry)| {
-                let file_type = entry.file_type().ok();
-                let kind = match file_type {
-                    Some(t) if t.is_dir() => "directory",
-                    Some(t) if t.is_file() => pio::read_header_prefix(&entry.path(), 512, true)
-                        .map_or("unreadable", |head| {
-                            sniff(Some(&name), &head, head.len() == 512).as_str()
-                        }),
-                    _ => "other",
-                };
-                let mut item = json!({ "name": name, "kind": kind });
-                if file_type.is_some_and(|t| t.is_file()) {
-                    item["bytes"] = json!(entry.metadata().map_or(0, |m| m.len()));
+        let overhead = r#"{"entries":[],"truncated":false}"#.len();
+        // Even an empty name and kind require this much space on the wire.
+        let k = max.min((MAX_OUTPUT_CHARS - overhead) / r#"{"name":"","kind":""}"#.len());
+        let mut top = BTreeSet::new();
+        let mut page = Items::new(overhead);
+        for entry in std::fs::read_dir(&dir)?.flatten() {
+            let raw = entry.file_name();
+            let name = raw.to_string_lossy().into_owned();
+            if show_hidden || !name.starts_with('.') {
+                top.insert((name, raw));
+                if top.len() > k {
+                    top.pop_last();
+                    page.truncated = true;
                 }
-                item
-            })
-            .collect();
-        Ok(json!({ "entries": entries, "truncated": truncated }))
+            }
+        }
+        for (name, raw) in top {
+            let path = dir.join(raw);
+            let metadata = path.symlink_metadata().ok();
+            let kind = match &metadata {
+                Some(m) if m.is_dir() => "directory",
+                Some(m) if m.is_file() => pio::read_header_prefix(&path, 512, true)
+                    .map_or("unreadable", |head| {
+                        sniff(Some(&name), &head, head.len() == 512).as_str()
+                    }),
+                _ => "other",
+            };
+            let mut item = json!({ "name": name, "kind": kind });
+            if let Some(file) = metadata.filter(|m| m.is_file()) {
+                item["bytes"] = json!(file.len());
+            }
+            if !page.push(item) {
+                break;
+            }
+        }
+        let mut value = json!({ "truncated": page.truncated });
+        value["entries"] = Value::Array(page.items);
+        Ok(value)
+    }
+}
+
+fn positive(args: &Args, key: &str, default: usize) -> anyhow::Result<usize> {
+    let n = args.optional_usize(key)?.unwrap_or(default);
+    anyhow::ensure!(n > 0, "'{key}' must be >= 1");
+    Ok(n)
+}
+
+/// Reserve the empty response envelope once, then charge each compact JSON item and comma.
+struct Items {
+    items: Vec<Value>,
+    remaining: usize,
+    truncated: bool,
+}
+
+impl Items {
+    fn new(overhead: usize) -> Self {
+        Self {
+            items: Vec::new(),
+            remaining: MAX_OUTPUT_CHARS - overhead,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, item: Value) -> bool {
+        let cost = item.to_string().chars().count() + usize::from(!self.items.is_empty());
+        if cost > self.remaining {
+            self.truncated = true;
+            return false;
+        }
+        self.remaining -= cost;
+        self.items.push(item);
+        true
+    }
+}
+
+pub(crate) struct LineSearch {
+    needle: String,
+    case_sensitive: bool,
+    max: usize,
+    line: usize,
+    hits: Items,
+}
+
+impl LineSearch {
+    pub(crate) fn new(query: &str, case_sensitive: bool, max: usize) -> Self {
+        Self {
+            needle: if case_sensitive {
+                query.to_owned()
+            } else {
+                query.to_lowercase()
+            },
+            case_sensitive,
+            max,
+            line: 0,
+            hits: Items::new(r#"{"matches":[],"truncated":false}"#.len()),
+        }
+    }
+
+    pub(crate) fn scan(&mut self, text: &str, page: Option<usize>) -> bool {
+        if page.is_some() {
+            self.line = 0;
+        }
+        for line in sanitize_terminal_text(text).split('\n') {
+            self.line += 1;
+            let found = if self.case_sensitive {
+                line.contains(&self.needle)
+            } else {
+                line.to_lowercase().contains(&self.needle)
+            };
+            if found {
+                if self.hits.items.len() == self.max
+                    || line.chars().nth(self.hits.remaining).is_some()
+                {
+                    self.hits.truncated = true;
+                    return false;
+                }
+                let mut hit = json!({ "line": self.line, "text": line });
+                if let Some(page) = page {
+                    hit["page"] = json!(page);
+                }
+                if !self.hits.push(hit) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn finish(self) -> (Vec<Value>, bool) {
+        (self.hits.items, self.hits.truncated)
     }
 }
 
@@ -452,17 +611,33 @@ mod tests {
         serde_json::from_str::<Value>(&response.to_json_string()).unwrap()["result"].take()
     }
 
-    /// The tool's JSON on success, its error text on `isError`.
-    fn call(handler: &Handler, tool: &str, arguments: Value) -> Result<Value, String> {
+    fn rpc(handler: &Handler, tool: &str, arguments: Value) -> Value {
         let result = request(
             handler,
             "tools/call",
             json!({ "name": tool, "arguments": arguments }),
         );
-        let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+        let content = &result["content"][0];
+        assert_eq!(content["type"], "text");
+        let text = content["text"].as_str().unwrap();
+        assert!(text.chars().count() <= MAX_OUTPUT_CHARS);
+        assert_eq!(
+            serde_json::from_str::<Value>(text).unwrap(),
+            result["structuredContent"]
+        );
+        result
+    }
+
+    fn call(handler: &Handler, tool: &str, arguments: Value) -> Result<Value, String> {
+        let mut result = rpc(handler, tool, arguments);
         match result["isError"].as_bool() {
-            Some(false) => Ok(serde_json::from_str(&text).unwrap()),
-            _ => Err(text),
+            Some(false) => Ok(result["structuredContent"].take()),
+            Some(true) => {
+                let error = &result["structuredContent"]["error"];
+                assert_eq!(error["code"], "tool_error");
+                Err(error["message"].as_str().unwrap().to_owned())
+            }
+            None => panic!("missing isError"),
         }
     }
 
@@ -495,13 +670,42 @@ mod tests {
             .unwrap();
 
         let handler = Handler::new(&dir).unwrap();
-        let out = call(&handler, "render_page", json!({ "path": "noise.png" })).unwrap();
-        let encoded = out["png_base64"].as_str().unwrap();
+        let args = json!({ "path": "noise.png" });
+        let result = rpc(&handler, "render_page", args.clone());
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["content"].as_array().unwrap().len(), 2);
+        let out = &result["structuredContent"];
+        assert_eq!(
+            out,
+            &json!({"width":160, "height":160, "mime_type":"image/png"})
+        );
+        assert!(
+            !result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("png_base64")
+        );
+        let image = &result["content"][1];
+        assert_eq!(image["type"], "image");
+        assert_eq!(image["mimeType"], "image/png");
+        let encoded = image["data"].as_str().unwrap();
         assert!(encoded.len() > 32_000, "{}", encoded.len());
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .unwrap();
         assert_eq!(decoded, expected);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let response = runtime
+            .block_on(handler.call_tool_response("render_page", args.clone()))
+            .unwrap()
+            .with_warning("warning");
+        assert_eq!(response.images()[0].data, encoded);
+        let direct = runtime
+            .block_on(handler.call_tool("render_page", args))
+            .unwrap();
+        assert_eq!(direct.structured_content.as_ref(), Some(out));
         assert_eq!(
             (out["width"].clone(), out["mime_type"].clone()),
             (json!(160), json!("image/png"))
@@ -521,6 +725,168 @@ mod tests {
             "MCP must not write files"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn escaped_cjk_pages_reassemble_without_gaps() {
+        let dir = root("escaped");
+        let original = "한\"\t\\\n".repeat(MAX_OUTPUT_CHARS / 8);
+        std::fs::write(dir.join("body.txt"), &original).unwrap();
+        let handler = Handler::new(&dir).unwrap();
+        let mut text = String::new();
+        let mut offset = 0;
+        loop {
+            let page = call(
+                &handler,
+                "read_text",
+                json!({"path":"body.txt","offset":offset,"max_chars":usize::MAX}),
+            )
+            .unwrap();
+            let chunk = page["text"].as_str().unwrap();
+            text.push_str(chunk);
+            if page["truncated"] == false {
+                assert!(page.get("next_offset").is_none());
+                break;
+            }
+            assert_eq!(page["truncated"], true);
+            assert!(!chunk.is_empty());
+            offset += chunk.chars().count();
+            assert_eq!(page["next_offset"], offset);
+        }
+        assert!(offset > 0);
+        assert_eq!(text, original);
+        let end = call(
+            &handler,
+            "read_text",
+            json!({"path":"body.txt","offset":usize::MAX}),
+        )
+        .unwrap();
+        assert_eq!(end, json!({"text":"","truncated":false}));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn escaped_outline_and_hits_respect_serialized_budget() {
+        let dir = root("budget");
+        let heading = "\\".repeat(MAX_OUTPUT_CHARS / 4);
+        let raw = format!("<html><h1>A{heading}</h1><h1>B{heading}</h1></html>");
+        std::fs::write(dir.join("headings.html"), raw).unwrap();
+        let handler = Handler::new(&dir).unwrap();
+        let page = call(
+            &handler,
+            "inspect_file",
+            json!({"path":"headings.html","max_outline":usize::MAX}),
+        )
+        .unwrap();
+        assert_eq!(page["next_outline_offset"], 1);
+        assert_eq!(page["truncated"], true);
+        assert_eq!(page["outline"][0]["title"], format!("A{heading}"));
+        let end = call(
+            &handler,
+            "inspect_file",
+            json!({"path":"headings.html","outline_offset":1}),
+        )
+        .unwrap();
+        assert_eq!(end["truncated"], false);
+        assert_eq!(end["outline"][0]["title"], format!("B{heading}"));
+        let hits = call(
+            &handler,
+            "search_file",
+            json!({"path":"headings.html","query":"\\","case_sensitive":true}),
+        )
+        .unwrap();
+        assert_eq!(hits["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(hits["truncated"], true);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn page_size_zero_reports_a_lower_bound() {
+        let dir = root("limits");
+        let handler = Handler::new(&dir).unwrap();
+        for (tool, key) in [
+            ("inspect_file", "max_outline"),
+            ("read_text", "max_chars"),
+            ("search_file", "max_matches"),
+            ("list_dir", "max_entries"),
+        ] {
+            let mut args = json!({"path":".",key:0});
+            if tool == "search_file" {
+                args["query"] = json!("text");
+            }
+            let err = call(&handler, tool, args).unwrap_err();
+            assert!(
+                err.contains("must be >= 1") && !err.contains(&usize::MAX.to_string()),
+                "{err}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn office_metadata_survives_unreadable_documents() {
+        let dir = root("ole");
+        std::fs::write(dir.join("locked.xlsm"), b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1").unwrap();
+        let handler = Handler::new(&dir).unwrap();
+        let args = json!({"path":"locked.xlsm"});
+        let info = call(&handler, "inspect_file", args.clone()).unwrap();
+        assert_eq!(info["kind"], "office");
+        assert_eq!(info["format"], "xlsx");
+        assert!(info["error"].as_str().unwrap().contains("OLE2"));
+        let why = if cfg!(feature = "office") {
+            "OLE2"
+        } else {
+            "office files require the office feature"
+        };
+        for tool in ["read_text", "search_file"] {
+            let mut request = args.clone();
+            if tool == "search_file" {
+                request["query"] = json!("text");
+            }
+            assert!(call(&handler, tool, request).unwrap_err().contains(why));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn office_inspect_read_and_search() {
+        let dir = root("ooxml");
+        let handler = Handler::new(&dir).unwrap();
+        for (name, bytes, expected) in crate::office_text::tests::documents() {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            let info = call(&handler, "inspect_file", json!({"path":name})).unwrap();
+            assert_eq!(info["kind"], "office");
+            assert_eq!(info["format"], &name[..4]);
+            assert!(info.get("error").is_none(), "{info}");
+            let page = call(
+                &handler,
+                "read_text",
+                json!({"path":name,"offset":1,"max_chars":2}),
+            )
+            .unwrap();
+            assert_eq!(
+                page["text"],
+                expected.chars().skip(1).take(2).collect::<String>()
+            );
+            assert_eq!(page["next_offset"], 3);
+            let hits = call(
+                &handler,
+                "search_file",
+                json!({"path":name, "query":"nEEDle","max_matches":1}),
+            )
+            .unwrap();
+            assert_eq!(hits["matches"].as_array().unwrap().len(), 1, "{name}");
+            assert_eq!(hits["truncated"], expected.matches("Needle").count() > 1);
+            let exact = call(
+                &handler,
+                "search_file",
+                json!({"path":name, "query":"nEEDle","case_sensitive":true}),
+            )
+            .unwrap();
+            assert_eq!(exact["matches"], json!([]));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

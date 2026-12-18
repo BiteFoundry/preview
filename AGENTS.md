@@ -19,8 +19,8 @@ preview-core  <--  preview-cdp  <--  preview-cli (binary `preview`)
 - `crates/preview-cli`: CLI subcommands, the TUI (feature `tui`), the stdio MCP server
   (feature `mcp`), HTML page scripts (feature `html-js`), inline SVG/canvas graphics in the
   HTML view (feature `svg-graphics`), the browser-backed HTML view and capture (feature
-  `cdp`: TUI `F6`, `render`/`cat`, MCP `render_page`) and read-only `.docx`/`.xlsx`/`.pptx`
-  views in the TUI (feature `office`). All six features are on by default.
+  `cdp`: TUI `F6`, `render`/`cat`, MCP `render_page` with a native `image` block) and read-only
+  Office TUI views and CLI/MCP text extraction (feature `office`). All six features are on by default.
 
 ## Local verification (run before committing)
 
@@ -63,8 +63,8 @@ cargo test -p preview-cdp --test live_cdp -- --ignored --nocapture
   with an isolated temporary profile that is removed when it closes.
 - **Browser network**: TUI and CLI HTML may load public and local resources; MCP `render_page`
   is offline (only the document's folder through the scoped server; no `file://`, no network).
-- **Secrets**: no passwords in argv (`--password-env` or the TUI prompt only); never log
-  passwords or raw MCP arguments.
+- **Secrets**: use `--password-env VAR` for encrypted PDFs in both the CLI and TUI. Keep passwords
+  out of argv and never log passwords or raw MCP arguments.
 - **Features**: `html-js` (`bitefoundry-tui-preview/html-js`), `svg-graphics`
   (`bitefoundry-tui-preview/html-graphics`), `cdp` (`preview-cdp`) and `office`
   (`bitefoundry-{docx,xlsx,pptx}` with `tui` only) are on by default; keep

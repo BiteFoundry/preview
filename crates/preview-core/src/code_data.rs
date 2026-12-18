@@ -185,6 +185,16 @@ pub fn read_table(bytes: &[u8], delimiter: u8) -> Result<Vec<Vec<String>>> {
 /// Lays out table rows as aligned text lines with a rule under the header.
 pub fn table_lines(rows: &[Vec<String>]) -> Vec<String> {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    // Avoid a rectangular expansion dominated by missing cells, or padding alone
+    // larger than the input budget. Preserve even long fields in the unaligned view.
+    let projected = rows.len().saturating_mul(cols);
+    let present = rows.iter().map(Vec::len).sum::<usize>();
+    if projected - present > present
+        || projected.saturating_mul(MAX_COLUMN_WIDTH + " │ ".len())
+            > crate::io::DEFAULT_MAX_BYTES as usize
+    {
+        return rows.iter().map(|row| row.join(" │ ")).collect();
+    }
     let mut widths = vec![0usize; cols];
     for row in rows {
         for (w, cell) in widths.iter_mut().zip(row) {

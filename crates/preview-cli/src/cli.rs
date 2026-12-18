@@ -90,12 +90,13 @@ pub struct CatArgs {
     pub page: u32,
     #[arg(long, default_value_t = DEFAULT_DPI)]
     pub dpi: f32,
-    /// Output width in cells (default: terminal width, or 80)
+    /// Output width in cells (terminal width or 80, unbounded for Kitty)
     #[arg(long)]
     pub width: Option<u16>,
-    /// Output height in cells (default: terminal height, or 24)
+    /// Output height in cells (terminal height or 24, unbounded for Kitty)
     #[arg(long)]
     pub height: Option<u16>,
+    /// Image protocol (explicit selection overrides environment detection)
     #[arg(long, value_enum, default_value_t = Protocol::Auto)]
     pub protocol: Protocol,
     #[arg(long, value_enum, default_value_t = CatFormat::Auto)]

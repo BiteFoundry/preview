@@ -160,6 +160,46 @@ pub struct ExtractedText {
     pub truncated: bool,
 }
 
+/// Collect a character range across document fragments without storing the skipped prefix.
+pub struct TextPage {
+    skip: usize,
+    remaining: usize,
+    result: ExtractedText,
+}
+
+impl TextPage {
+    pub fn new(offset: usize, max_chars: usize) -> Self {
+        Self {
+            skip: offset,
+            remaining: max_chars,
+            result: ExtractedText {
+                text: String::new(),
+                truncated: false,
+            },
+        }
+    }
+
+    /// Returns false on the first visible character beyond the requested range.
+    pub fn push(&mut self, fragment: &str) -> bool {
+        for ch in sanitize_terminal_text(fragment).chars() {
+            if self.skip > 0 {
+                self.skip -= 1;
+            } else if self.remaining > 0 {
+                self.result.text.push(ch);
+                self.remaining -= 1;
+            } else {
+                self.result.truncated = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn finish(self) -> ExtractedText {
+        self.result
+    }
+}
+
 /// Straight (non-premultiplied) RGBA8 pixels, `width * height * 4` bytes.
 #[derive(Debug, Clone)]
 pub struct RenderedPage {
@@ -272,46 +312,58 @@ impl Source {
     }
 
     /// Terminal-safe text of the document, cut at `max_chars` characters. `pages` is a 0-based
-    /// inclusive PDF page range (all pages when `None`); `width` wraps rendered HTML/Markdown.
+    /// inclusive PDF page range (all pages when `None`). DOM text is independent of display width.
     pub fn extract_text(
         &self,
         password: &str,
         pages: Option<(usize, usize)>,
-        width: u16,
+        _width: u16,
         max_chars: usize,
     ) -> Result<ExtractedText> {
-        let text = match self.kind {
+        self.extract_text_page(password, pages, 0, max_chars)
+    }
+
+    /// As [`Self::extract_text`], skipping `offset` sanitized characters.
+    pub fn extract_text_page(
+        &self,
+        password: &str,
+        pages: Option<(usize, usize)>,
+        offset: usize,
+        max_chars: usize,
+    ) -> Result<ExtractedText> {
+        let mut out = TextPage::new(offset, max_chars);
+        match self.kind {
             FileKind::Pdf => {
                 let pdf = pdf::open_pdf(self.bytes.clone(), password)?;
                 let count = pdf.pages().len();
                 let (first, last) = pages.unwrap_or((0, count.saturating_sub(1)));
-                let mut out = String::new();
                 for index in first..=last {
-                    if index > first {
-                        out.push_str("\n\n");
-                    }
-                    out.push_str(&pdf::extract_text(&pdf, index)?);
-                    if out.len() > max_chars.saturating_mul(4) {
+                    if (index > first && !out.push("\n\n"))
+                        || !out.push(&pdf::extract_text(&pdf, index)?)
+                    {
                         break;
                     }
                 }
-                out
             }
+            _ => {
+                out.push(&self.document_text()?);
+            }
+        }
+        Ok(out.finish())
+    }
+
+    /// Untrusted text of a non-paginated document, before terminal sanitization.
+    pub fn document_text(&self) -> Result<Cow<'_, str>> {
+        match self.kind {
             FileKind::Html | FileKind::Markdown => {
-                html_md::rendered_text(self.kind, &self.text(), width)
+                Ok(html_md::rendered_text(self.kind, &self.text(), 0).into())
             }
+            FileKind::Pdf => bail!("use page extraction for PDF files"),
             FileKind::Image | FileKind::Svg | FileKind::Office | FileKind::Binary => {
                 bail!("{} files have no extractable text", self.kind)
             }
-            _ => self.text().into_owned(),
-        };
-        let clean = sanitize_terminal_text(&text);
-        let truncated = clean.chars().nth(max_chars).is_some();
-        let text = match clean.char_indices().nth(max_chars) {
-            Some((cut, _)) => clean[..cut].to_owned(),
-            None => clean.into_owned(),
-        };
-        Ok(ExtractedText { text, truncated })
+            _ => Ok(self.text()),
+        }
     }
 
     /// Renders one 0-based page (PDF) or the whole image (SVG/raster) to straight RGBA8.
@@ -339,6 +391,12 @@ impl Source {
 /// Classifies content from its bytes first and its name second. Set `is_truncated_sample`
 /// when `bytes` is only a prefix of the file (for example a 512-byte directory-listing sniff).
 pub fn sniff(name: Option<&str>, bytes: &[u8], is_truncated_sample: bool) -> FileKind {
+    if bytes.is_empty() {
+        return FileKind::Text;
+    }
+    if office::is_office(name, bytes) {
+        return FileKind::Office;
+    }
     if bytes.starts_with(b"\x00\x00\x01\x00")
         || bytes.starts_with(b"II*\x00")
         || bytes.starts_with(b"MM\x00*")
@@ -363,9 +421,7 @@ pub fn sniff(name: Option<&str>, bytes: &[u8], is_truncated_sample: bool) -> Fil
         ContentKind::PlainText => text_kind(name),
         ContentKind::Binary => {
             let ext = extension(name);
-            if office::is_office(name, bytes) {
-                FileKind::Office
-            } else if matches!(ext.as_str(), "ico" | "tif" | "tiff") {
+            if matches!(ext.as_str(), "ico" | "tif" | "tiff") {
                 FileKind::Image
             } else if is_cut_utf8(bytes, is_truncated_sample) {
                 text_kind(name)
