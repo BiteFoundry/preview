@@ -708,3 +708,83 @@ fn unix_symlink_is_rejected_without_follow() {
     assert!(io::read_regular_bounded(&link, 16, true).is_err());
     assert_eq!(io::read_regular_bounded(&link, 16, false).unwrap(), b"data");
 }
+
+#[test]
+fn plain_dom_text_keeps_css_boundaries_tables_code_and_literal_bars() {
+    let slides = r#"<html><style>.kpi b {display:block} .hidden {display:none}</style>
+        <section class="kpi"><b>-1.56 MiB</b>Linux x64</section><span class="hidden">secret</span>
+        <table><tr><th>OS</th><th>CPU</th></tr><tr><td>Linux</td><td>x64</td></tr></table>
+        <pre>if a │ b
+    indented</pre></html>"#;
+    let report = r#"<html><style>.tag {display:inline-block} .hide {display:none}</style>
+        <div>82,384 lines<span class="tag">experimental</span></div><p class="hide">secret</p></html>"#;
+    for (name, raw, expected) in [
+        ("02-slides.html", slides, "-1.56 MiB Linux x64"),
+        ("02b-ccn-report.html", report, "82,384 lines experimental"),
+    ] {
+        let text = source(name, raw)
+            .extract_text("", None, 4, usize::MAX)
+            .unwrap()
+            .text;
+        assert!(
+            text.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains(expected),
+            "{text:?}"
+        );
+        assert!(
+            !text.contains("secret") && !text.contains("════") && !text.contains('▌'),
+            "{text:?}"
+        );
+        if raw == slides {
+            assert!(
+                text.contains("OS\tCPU") && text.contains("Linux\tx64"),
+                "{text:?}"
+            );
+            assert!(text.contains("if a │ b\n    indented"), "{text:?}");
+        }
+    }
+    let md = source(
+        "notes.md",
+        "# Heading\n\n> Quote\n\n~~~\na │ b\n~~~\n\n|A|B|\n|-|-|\n|1|2|\n",
+    );
+    let text = md.extract_text("", None, 3, usize::MAX).unwrap().text;
+    assert!(text.contains("a │ b") && text.contains("1\t2"), "{text:?}");
+    assert!(
+        !text.contains("════") && !text.contains("▌ ") && !text.contains("│ Quote"),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn text_page_offsets_follow_sanitized_unicode_across_fragments() {
+    let mut page = preview_core::TextPage::new(1, 2);
+    assert!(page.push("a\x1b[31m한"));
+    assert!(!page.push("\u{202e}글x"));
+    let got = page.finish();
+    assert_eq!(got.text, "한글");
+    assert!(got.truncated);
+}
+
+#[test]
+fn ragged_csv_falls_back_without_padding_or_losing_fields() {
+    let last = "끝".repeat(80);
+    let raw = format!("a,b\n{}{}\n{}", "v,".repeat(4096), last, "x\n".repeat(2000));
+    let lines = code_data::source_lines(&source("ragged.csv", raw), true).unwrap();
+    assert_eq!(lines.len(), 2002);
+    assert_eq!(lines[1].matches('v').count(), 4096);
+    assert!(lines[1].ends_with(&last));
+    assert_eq!(lines.last().unwrap(), "x");
+}
+
+#[test]
+fn empty_and_ole2_sniffing_precede_extension_hints() {
+    assert_eq!(sniff(Some("empty.pdf"), b"", false), FileKind::Text);
+    assert!(office::is_ole2(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"));
+    assert!(!office::is_ole2(b"PK\x03\x04"));
+    assert_eq!(
+        sniff(Some("short.docx"), b"PK\x03\x04", false),
+        FileKind::Office
+    );
+}

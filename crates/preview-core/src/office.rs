@@ -20,11 +20,20 @@ pub const LEGACY_OFFICE_MESSAGE: &str =
 
 /// `true` for a legacy binary Office file name (`.doc`, `.xls` or `.ppt`).
 pub fn is_legacy_office(name: &str) -> bool {
-    name.rsplit_once('.').is_some_and(|(_, ext)| {
-        ["doc", "xls", "ppt"]
-            .iter()
-            .any(|e| ext.eq_ignore_ascii_case(e))
-    })
+    legacy_format(name).is_some()
+}
+
+/// Legacy binary format implied by the extension, if any.
+pub fn legacy_format(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit_once('.')?.1;
+    ["doc", "xls", "ppt"]
+        .into_iter()
+        .find(|e| ext.eq_ignore_ascii_case(e))
+}
+
+/// OLE2 compound files include both legacy Office documents and encrypted OOXML.
+pub fn is_ole2(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")
 }
 
 /// `true` for a ZIP container (`PK\x03\x04`) named like an Office Open XML document, or an OLE2
@@ -33,8 +42,7 @@ pub fn is_office(name: Option<&str>, bytes: &[u8]) -> bool {
     let Some(name) = name else { return false };
     let ooxml = office_app(name).is_some();
     (bytes.starts_with(b"PK\x03\x04") && ooxml)
-        || (bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")
-            && (ooxml || is_legacy_office(name)))
+        || (is_ole2(bytes) && (ooxml || is_legacy_office(name)))
 }
 
 /// The installed app `bin`: searched on `PATH` (as `.exe`, `.cmd` or `.ps1` on Windows, where

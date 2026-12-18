@@ -57,8 +57,13 @@ fn pdf(pages: &[&str], size: (u32, u32), encrypt: Option<&str>) -> Vec<u8> {
 }
 
 fn preview(args: &[&str], stdin: &[u8]) -> Output {
+    preview_with_env(args, stdin, &[])
+}
+
+fn preview_with_env(args: &[&str], stdin: &[u8], vars: &[(&str, &str)]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_preview"))
         .args(args)
+        .envs(vars.iter().copied())
         .env_remove("PREVIEW_TEST_UNSET")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -136,6 +141,43 @@ fn text_selects_one_based_pages() {
 }
 
 #[test]
+#[cfg(feature = "mcp")]
+fn mcp_pdf_search_stops_after_one_extra_match() {
+    let dir = std::env::temp_dir().join(format!("preview-search-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pages.pdf");
+    std::fs::write(
+        &path,
+        pdf(&["skip", "First match", "Second match"], (612, 792), None),
+    )
+    .unwrap();
+    let request = serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"search_file","arguments":{"path":"pages.pdf","query":"match","max_matches":1}}
+    });
+    let out = stdout(&preview(
+        &["mcp", "--root", dir.to_str().unwrap()],
+        format!("{request}\n").as_bytes(),
+    ));
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    let response: Value = serde_json::from_str(&out).unwrap();
+    let result = &response["result"];
+    assert_eq!(result["isError"], false, "{response}");
+    let hits = &result["structuredContent"];
+    assert_eq!(hits["truncated"], true);
+    assert_eq!(hits["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(hits["matches"][0]["page"], 2);
+    assert_eq!(hits["matches"][0]["line"], 1);
+    assert!(
+        hits["matches"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("First match")
+    );
+}
+
+#[test]
 fn cat_halfblock_json_from_stdin() {
     let out = stdout(&preview(
         &[
@@ -182,6 +224,172 @@ fn render_out_never_overwrites() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(std::fs::read(&path).unwrap(), b"keep");
     std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn json_runtime_errors_are_one_stderr_object() {
+    for command in ["info", "text"] {
+        let out = preview(&[command, "-", "--json", "--max-bytes", "1"], b"too large");
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["ok"], false);
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("cannot read stdin")
+        );
+    }
+    assert_eq!(
+        preview(&["text", "-", "--json", "--pages", "0"], b"")
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn empty_ole2_legacy_and_damaged_files_report_the_reason() {
+    for cmd in ["info", "cat"] {
+        let empty = stdout(&preview(&[cmd, "-", "--name", "empty.pdf"], b""));
+        assert!(empty.contains("Empty file: nothing to preview."), "{empty}");
+        let ole = stdout(&preview(
+            &[cmd, "-", "--name", "secret.xlsx"],
+            b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
+        ));
+        assert!(
+            ole.contains("OLE2") && !ole.contains("app:") && !ole.contains("open it"),
+            "{ole}"
+        );
+    }
+    for (name, data, format) in [
+        (
+            "legacy.DOC",
+            &b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"[..],
+            "doc",
+        ),
+        ("broken.docm", &b"PK\x03\x04\0broken"[..], "docx"),
+    ] {
+        let info: Value = serde_json::from_str(&stdout(&preview(
+            &["info", "-", "--json", "--name", name],
+            data,
+        )))
+        .unwrap();
+        assert_eq!(info["kind"], "office");
+        assert_eq!(info["format"], format);
+        if cfg!(feature = "office") || format == "doc" {
+            assert!(info["error"].is_string());
+        }
+        let err = preview(&["text", "-", "--json", "--name", name], data);
+        assert_eq!(err.status.code(), Some(1));
+        let msg: Value = serde_json::from_slice(&err.stderr).unwrap();
+        let why = match (cfg!(feature = "office"), format) {
+            (false, _) => "office files require the office feature",
+            (true, "doc") => "legacy binary Office format (.doc/.xls/.ppt) has no extractable text",
+            _ => "cannot read DOCX",
+        };
+        assert!(msg["error"].as_str().unwrap().contains(why), "{msg}");
+    }
+}
+
+#[cfg(feature = "office")]
+#[test]
+fn cli_extracts_office_body_and_reports_format() {
+    use bitefoundry_docx::{DocxDocument, MarkdownDoc, MdBlock, MdInline};
+    let doc = DocxDocument::from_markdown_doc_bytes(&MarkdownDoc {
+        blocks: vec![MdBlock::Paragraph(vec![MdInline::Text(
+            "가나다 본문".into(),
+        )])],
+        ..Default::default()
+    })
+    .unwrap();
+    let info: Value = serde_json::from_str(&stdout(&preview(
+        &["info", "-", "--name", "a.docx", "--json"],
+        &doc,
+    )))
+    .unwrap();
+    assert_eq!(info["kind"], "office");
+    assert_eq!(info["format"], "docx");
+    assert!(info.get("error").is_none());
+    let text: Value = serde_json::from_str(&stdout(&preview(
+        &[
+            "text",
+            "-",
+            "--name",
+            "a.docm",
+            "--max-chars",
+            "3",
+            "--json",
+        ],
+        &doc,
+    )))
+    .unwrap();
+    assert_eq!(text, serde_json::json!({"text":"가나다","truncated":true}));
+}
+
+#[test]
+fn cat_honors_explicit_protocol_and_kitty_axes() {
+    let env = [
+        ("BITEFOUNDRY_IMAGE_PROTOCOL", "sixel"),
+        ("BITEFOUNDRY_CELL_PIXEL_SIZE", "8x16"),
+    ];
+    let render = |protocol: &str, dims: &[&str]| {
+        let mut args = vec!["cat", "-", "--format", "image", "--protocol", protocol];
+        args.extend_from_slice(dims);
+        stdout(&preview_with_env(&args, SVG_RED.as_bytes(), &env))
+    };
+    let blocks = render("halfblock", &["--width", "4"]);
+    assert!(
+        blocks.contains('▀') && !blocks.contains("\x1bP"),
+        "{blocks:?}"
+    );
+    for (dims, axis) in [
+        (&[][..], ""),
+        (&["--width", "80"], "c=80,"),
+        (&["--height", "24"], "r=24,"),
+        (&["--width", "80", "--height", "2"], "r=2,"),
+        (&["--width", "2", "--height", "24"], "c=2,"),
+    ] {
+        let kitty = render("kitty", dims);
+        assert!(
+            kitty.starts_with(&format!("\x1b_Gf=100,a=T,{axis}m=")),
+            "{kitty:?}"
+        );
+    }
+}
+
+#[test]
+fn cat_emits_one_final_lf_and_preserves_interior_breaks() {
+    for (kind, raw) in [
+        ("html", "<pre>alpha\n\nbeta</pre>"),
+        ("markdown", "~~~\nalpha\n\nbeta\n~~~\n"),
+        ("text", "alpha\n\nbeta\n\n"),
+    ] {
+        let printed = stdout(&preview(&["cat", "-", "--as", kind], raw.as_bytes()));
+        assert!(
+            printed.ends_with('\n') && !printed.ends_with("\n\n"),
+            "{printed:?}"
+        );
+        assert!(
+            printed.contains("alpha") && printed.contains("beta") && printed.lines().count() >= 3,
+            "{printed:?}"
+        );
+    }
+}
+
+#[cfg(feature = "svg-graphics")]
+#[test]
+fn cat_replaces_only_the_inline_svg_rows() {
+    let html = r#"<p>Above</p><svg xmlns="http://www.w3.org/2000/svg" width="100" height="140" aria-label="Revenue"><rect width="40" height="20"/></svg><p>Below</p>"#;
+    let out = stdout(&preview(&["cat", "-", "--as", "html"], html.as_bytes()));
+    let visible: Vec<_> = out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(visible, ["Above", "Revenue", "Below"]);
+    assert!(!out.contains("\n\n\n") && !out.ends_with("\n\n"), "{out:?}");
 }
 
 #[test]

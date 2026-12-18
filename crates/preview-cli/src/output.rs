@@ -7,9 +7,10 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 use bitefoundry_media::{
-    DEFAULT_PREVIEW_BG_RGB, FitBox, TerminalGraphicsCaps, color_to_rgb, compute_halfblock_dims,
-    detect_graphics_caps, encode_png_rgba_fast, halfblock_lines_to_ansi,
-    render_ansi_stdout_with_caps, render_halfblocks_rgba,
+    DEFAULT_PREVIEW_BG_RGB, FitBox, TerminalGraphicsCaps, TerminalImageProtocol, color_to_rgb,
+    compute_halfblock_dims, detect_graphics_caps, encode_png_rgba_fast, halfblock_lines_to_ansi,
+    render_ansi_stdout_with_caps, render_halfblocks_rgba, render_kitty_png_fitted,
+    resolve_protocol_from_env_map,
 };
 use bitefoundry_runtime::safe_text::{sanitize_terminal_inline, sanitize_terminal_text};
 #[cfg(feature = "tui")]
@@ -25,15 +26,20 @@ use bitefoundry_tui_preview::HtmlTheme;
 use preview_cdp::{CancelHandle, CapturedPage, HtmlInput, NetworkPolicy, capture_html_page};
 #[cfg(feature = "cdp")]
 use preview_core::image_svg::decode_raster;
-use preview_core::{FileKind, RenderedPage, Source, code_data, html_md, io as pio, office};
-use serde_json::json;
+use preview_core::{
+    FileInfo, FileKind, RenderedPage, Source, code_data, html_md, io as pio, office,
+};
+use serde_json::{Value, json};
 
-use crate::cli::{CatArgs, CatFormat, InfoArgs, Input, RenderArgs, SourceOpts, TextArgs};
+use crate::cli::{CatArgs, CatFormat, InfoArgs, Input, Protocol, RenderArgs, SourceOpts, TextArgs};
 
 /// Background behind transparent pixels in halfblock output.
 const BG: (u8, u8, u8) = DEFAULT_PREVIEW_BG_RGB;
-/// Width used to wrap HTML/Markdown for `text` output.
-const TEXT_WIDTH: u16 = 100;
+const EMPTY: &str = "Empty file: nothing to preview.";
+const OLE2: &str =
+    "Office document in an OLE2 container (encrypted OOXML or legacy binary Office).";
+#[cfg(not(feature = "office"))]
+pub(crate) const OFFICE_REQUIRED: &str = "office files require the office feature";
 
 /// Reads `path` (or stdin for `-`) within `--max-bytes` and sniffs its kind.
 pub fn load_source(path: &Path, opts: &SourceOpts) -> Result<Source> {
@@ -114,12 +120,51 @@ fn load(input: &Input) -> Result<(Source, String)> {
     ))
 }
 
+pub(crate) struct OfficeInspect {
+    pub format: &'static str,
+    pub error: Option<String>,
+}
+
+pub(crate) fn office_metadata(source: &Source) -> OfficeInspect {
+    let name = source.name.as_deref().unwrap_or_default();
+    let legacy = office::legacy_format(name);
+    let error = if legacy.is_some() {
+        Some("legacy binary Office format (.doc/.xls/.ppt) has no extractable text".into())
+    } else if office::is_ole2(&source.bytes) {
+        Some(OLE2.into())
+    } else {
+        None
+    };
+    OfficeInspect {
+        format: legacy
+            .or_else(|| office::office_app(name))
+            .unwrap_or("unknown"),
+        error,
+    }
+}
+
+pub(crate) fn info_value(source: &Source, info: &FileInfo, _max_bytes: u64) -> Result<Value> {
+    let mut value = serde_json::to_value(info)?;
+    if source.kind == FileKind::Office {
+        #[cfg(feature = "office")]
+        let details = crate::office_text::inspect_office(source, _max_bytes);
+        #[cfg(not(feature = "office"))]
+        let details = office_metadata(source);
+        value["format"] = json!(details.format);
+        if let Some(error) = details.error {
+            value["error"] = json!(sanitize_terminal_inline(&error));
+        }
+    }
+    Ok(value)
+}
+
 pub fn info(args: &InfoArgs) -> Result<()> {
     let (source, password) = load(&args.input)?;
     let info = source.info(&password)?;
     let mut out = io::stdout().lock();
+    let value = info_value(&source, &info, args.input.source.max_bytes)?;
     if args.json {
-        serde_json::to_writer_pretty(&mut out, &info)?;
+        serde_json::to_writer_pretty(&mut out, &value)?;
         writeln!(out)?;
         return Ok(());
     }
@@ -147,7 +192,13 @@ pub fn info(args: &InfoArgs) -> Result<()> {
             writeln!(out, "{label}: {value}")?;
         }
     }
-    if let Some(app) = info.name.as_deref().and_then(office::office_app) {
+    if source.bytes.is_empty() {
+        writeln!(out, "{EMPTY}")?;
+    } else if let Some(error) = value["error"].as_str() {
+        writeln!(out, "error: {error}")?;
+    } else if info.kind == FileKind::Office
+        && let Some(app) = info.name.as_deref().and_then(office::office_app)
+    {
         writeln!(out, "app: {app}")?;
     }
     if !info.outline.is_empty() {
@@ -166,7 +217,17 @@ pub fn info(args: &InfoArgs) -> Result<()> {
 pub fn text(args: &TextArgs) -> Result<()> {
     let (source, password) = load(&args.input)?;
     let pages = args.pages.map(|r| (r.first, r.last));
-    let extracted = source.extract_text(&password, pages, TEXT_WIDTH, args.max_chars)?;
+    let extracted = match source.kind {
+        #[cfg(feature = "office")]
+        FileKind::Office => crate::office_text::extract_office_text(
+            &source,
+            args.input.source.max_bytes,
+            args.max_chars,
+        )?,
+        #[cfg(not(feature = "office"))]
+        FileKind::Office => bail!(OFFICE_REQUIRED),
+        _ => source.extract_text(&password, pages, 100, args.max_chars)?,
+    };
     let mut out = io::stdout().lock();
     if args.json {
         serde_json::to_writer_pretty(&mut out, &extracted)?;
@@ -206,7 +267,9 @@ pub fn cat(args: &CatArgs) -> Result<()> {
     let cols = args.width.unwrap_or(term_cols).max(1);
     let rows = args.height.unwrap_or(term_rows).max(1);
     let format = match args.format {
-        CatFormat::Auto if source.kind.is_visual() && tty => CatFormat::Image,
+        CatFormat::Auto if source.kind.is_visual() && (tty || args.protocol != Protocol::Auto) => {
+            CatFormat::Image
+        }
         CatFormat::Auto if source.kind.is_visual() => CatFormat::Halfblock,
         CatFormat::Auto => CatFormat::Text,
         other => other,
@@ -238,7 +301,11 @@ pub fn cat(args: &CatArgs) -> Result<()> {
         }
         CatFormat::Text => {
             let text = text_view(&source, &password, args.page, cols)?;
-            out.write_all(sanitize_terminal_text(&text).as_bytes())?;
+            out.write_all(
+                sanitize_terminal_text(&text)
+                    .trim_end_matches('\n')
+                    .as_bytes(),
+            )?;
             writeln!(out)?;
         }
         CatFormat::Halfblock => {
@@ -280,8 +347,17 @@ pub fn cat(args: &CatArgs) -> Result<()> {
                     encode_png_rgba_fast(&page.rgba, page.width, page.height)?
                 }
             };
-            let caps = detect_graphics_caps(args.protocol.preference());
-            out.write_all(render_ansi_stdout_with_caps(&png, cols, rows, caps)?.as_bytes())?;
+            let pref = args.protocol.preference();
+            let mut caps = detect_graphics_caps(pref);
+            if args.protocol != Protocol::Auto {
+                caps.protocol = resolve_protocol_from_env_map(pref, &Default::default());
+            }
+            let image = if caps.protocol == TerminalImageProtocol::Kitty {
+                render_kitty_png_fitted(&png, args.width, args.height, caps.cell_px)?
+            } else {
+                render_ansi_stdout_with_caps(&png, cols, rows, caps)?
+            };
+            out.write_all(image.as_bytes())?;
         }
         CatFormat::Auto => unreachable!("auto is resolved above"),
     }
@@ -311,13 +387,17 @@ fn write_rich_text(
     tier: TerminalColorTier,
     theme: &HtmlTheme,
 ) -> Result<()> {
-    if !tty || tier == TerminalColorTier::NoColor {
-        let text = html_md::rendered_text(source.kind, &source.text(), width);
-        out.write_all(sanitize_terminal_text(&text).as_bytes())?;
+    let tier = if tty {
+        tier
+    } else {
+        TerminalColorTier::NoColor
+    };
+    let theme = (tier != TerminalColorTier::NoColor).then_some(theme);
+    let mut lines = html_md::render_for_cat(source.kind, &source.text(), width, theme).lines;
+    if lines.is_empty() {
         writeln!(out)?;
         return Ok(());
     }
-    let mut lines = html_md::render(source.kind, &source.text(), width, theme).lines;
     for span in lines.iter_mut().flat_map(|line| line.spans.iter_mut()) {
         span.content = Cow::Owned(sanitize_terminal_inline(&span.content).into_owned());
     }
@@ -328,6 +408,7 @@ fn write_rich_text(
 /// The document as text for `cat --format text`.
 fn text_view(source: &Source, password: &str, page: u32, width: u16) -> Result<String> {
     Ok(match source.kind {
+        _ if source.bytes.is_empty() => EMPTY.to_owned(),
         FileKind::Pdf => {
             let index = page_index(page);
             source
@@ -335,7 +416,12 @@ fn text_view(source: &Source, password: &str, page: u32, width: u16) -> Result<S
                 .text
         }
         FileKind::Html | FileKind::Markdown => {
-            html_md::rendered_text(source.kind, &source.text(), width)
+            html_md::render_for_cat(source.kind, &source.text(), width, None)
+                .lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
         }
         FileKind::Image => bail!("images have no text form; use --format image or halfblock"),
         FileKind::Binary => bail!("binary file: nothing to print as text"),
@@ -346,6 +432,7 @@ fn text_view(source: &Source, password: &str, page: u32, width: u16) -> Result<S
                 _ if name.is_some_and(office::is_legacy_office) => {
                     office::LEGACY_OFFICE_MESSAGE.to_owned()
                 }
+                Some(_) if office::is_ole2(&source.bytes) => OLE2.to_owned(),
                 Some(app) => {
                     format!(
                         "Office document ({size} bytes): open it with the BiteFoundry {app} app."
