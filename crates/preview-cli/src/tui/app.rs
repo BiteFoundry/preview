@@ -8,7 +8,7 @@ use bitefoundry_media::{
     DEFAULT_PREVIEW_BG_RGB, RenderedTerminalImage, TerminalGraphicsCaps, TerminalImageProtocol,
     color_to_rgb, decode_and_render_for_protocol, encode_png_rgba_fast,
 };
-use bitefoundry_runtime::desktop::{open_external_url, open_local_file};
+use bitefoundry_runtime::desktop::open_local_file;
 use bitefoundry_runtime::safe_text::sanitize_terminal_text;
 use bitefoundry_runtime::safe_text::{is_openable_url, sanitize_terminal_inline};
 use bitefoundry_runtime::watch::FileStamp;
@@ -16,7 +16,10 @@ use bitefoundry_theme::{
     ThemeCatalog, ThemePickerLayout, ThemePickerOutcome, ThemePickerState, ThemeTokens,
     midnight_dark, no_color, resolve_from_catalog,
 };
-use bitefoundry_tui_chrome::normalize_ime_key;
+use bitefoundry_tui_chrome::{
+    confirm::{ConfirmModalLayout, ConfirmOutcome, ConfirmSpec},
+    normalize_ime_key, printable_text_char,
+};
 use bitefoundry_tui_mouse::{
     DragSelectionState, PaneDividerDrag, ScrollbarDrag, ScrollbarGeom, encode_osc52_with_tmux,
 };
@@ -32,10 +35,53 @@ use preview_core::{FileKind, OutlineItem, Source, io as pio, office, pdf};
 use ratatui::layout::{Position, Rect};
 
 #[cfg(feature = "cdp")]
-use super::web::{self, Chrome, WebView};
+use super::web::WebView;
 use super::worker::Renderer;
 use crate::cli::{SourceOpts, TuiArgs};
 use crate::output;
+
+/// Shared shortcuts, including those that preempt live page input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Chrome {
+    RichView,
+    Quit,
+    CloseTab,
+    NextTab,
+    PrevTab,
+    Tab(usize),
+    OpenFiles,
+    ToggleFiles,
+    Theme,
+    Reload,
+    Browser,
+}
+
+pub(super) fn chrome_key(key: KeyEvent) -> Option<Chrome> {
+    let key = normalize_ime_key(key);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if ctrl && alt {
+        return None;
+    }
+    Some(match key.code {
+        KeyCode::F(6) => Chrome::RichView,
+        KeyCode::Char('c' | 'q' | 'C' | 'Q') if ctrl => Chrome::Quit,
+        KeyCode::Char('w') if ctrl => Chrome::CloseTab,
+        KeyCode::Left if alt => Chrome::PrevTab,
+        KeyCode::Right if alt => Chrome::NextTab,
+        KeyCode::Tab if ctrl && key.modifiers.contains(KeyModifiers::SHIFT) => Chrome::PrevTab,
+        KeyCode::PageUp if ctrl => Chrome::PrevTab,
+        KeyCode::PageDown | KeyCode::Tab if ctrl => Chrome::NextTab,
+        KeyCode::BackTab if ctrl => Chrome::PrevTab,
+        KeyCode::Char(d @ '1'..='9') if alt => Chrome::Tab(d as usize - '1' as usize),
+        KeyCode::Char('o') if ctrl => Chrome::OpenFiles,
+        KeyCode::Char('b') if ctrl => Chrome::ToggleFiles,
+        KeyCode::Char('t') if ctrl => Chrome::Theme,
+        KeyCode::Char('r') if ctrl => Chrome::Reload,
+        KeyCode::Char('o') if alt => Chrome::Browser,
+        _ => return None,
+    })
+}
 
 pub struct App {
     pub input: (
@@ -59,6 +105,8 @@ pub struct App {
     theme_id: String,
     catalog: ThemeCatalog,
     pub picker: Option<ThemePickerState>,
+    pub confirm: Option<ConfirmSpec>,
+    pub html_search: Option<String>,
     pub hits: Hits,
     pub next_watch_at: Instant,
     password: String,
@@ -71,6 +119,7 @@ pub struct App {
     pub handoff: Option<(&'static str, PathBuf, PathBuf)>,
     /// OSC 52 sequence the event loop writes to the terminal.
     pub clipboard: Option<String>,
+    pub external_url: Option<String>,
     pub selection: DragSelectionState,
     text_scrollbar: ScrollbarDrag,
     divider: PaneDividerDrag,
@@ -93,6 +142,7 @@ pub struct Hits {
     pub divider: Rect,
     pub html: HtmlPreviewLayout,
     pub picker: Option<ThemePickerLayout>,
+    pub confirm: ConfirmModalLayout,
 }
 
 #[cfg(feature = "cdp")]
@@ -215,6 +265,8 @@ impl App {
             theme_id: "midnight-dark".into(),
             catalog: ThemeCatalog::default(),
             picker: None,
+            confirm: None,
+            html_search: None,
             hits: Hits::default(),
             next_watch_at: Instant::now(),
             password: output::password(&args.source)?,
@@ -225,6 +277,7 @@ impl App {
             renderer: None,
             handoff: None,
             clipboard: None,
+            external_url: None,
             selection: DragSelectionState::default(),
             text_scrollbar: ScrollbarDrag::new(),
             divider: PaneDividerDrag::new(),
@@ -288,6 +341,9 @@ impl App {
             self.open_path(path, kind);
         }
         self.active = 0;
+        if !self.tabs.is_empty() {
+            self.tree_focus = false;
+        }
         if paths.len() == 1
             && let Some(dir) = self
                 .tabs
@@ -348,7 +404,19 @@ impl App {
         Ok(())
     }
 
+    fn leave_tab(&mut self) {
+        self.end_drag();
+        self.html_search = None;
+        if let Some(Body::Html(state)) = self.tabs.get_mut(self.active).map(|t| &mut t.body) {
+            if state.pending_script_url().is_some() {
+                self.status.clear();
+            }
+            state.clear_pending_script_url();
+        }
+    }
+
     fn push(&mut self, mut tab: Tab) {
+        self.leave_tab();
         self.next_id += 1;
         tab.id = self.next_id;
         self.tabs.push(tab);
@@ -371,7 +439,11 @@ impl App {
                     HtmlPreviewState::new_markdown(source.name.clone(), raw)
                 };
                 Body::Html(Box::new(
-                    state.with_copy_hint(true).with_browser_hint(is_file),
+                    state
+                        .with_copy_hint(true)
+                        .with_browser_hint(is_file)
+                        .with_footer_hint(false)
+                        .with_compact_close_pill(true),
                 ))
             }
             FileKind::Pdf | FileKind::Svg | FileKind::Image => {
@@ -427,7 +499,8 @@ impl App {
                     );
                 };
                 if office::is_ole2(&source.bytes) {
-                    return office(None,"OLE2 container. This may be an encrypted Office document or a legacy file.".into());
+                    let reason = "OLE2 container. This may be an encrypted Office document or a legacy file.";
+                    return office(None, reason.into());
                 }
                 let app = is_file.then_some(format);
                 let action = match app {
@@ -464,7 +537,7 @@ impl App {
 
     fn activate(&mut self, index: usize) {
         if index < self.tabs.len() {
-            self.selection.clear();
+            self.leave_tab();
             self.active = index;
             self.reload(index, false);
             #[cfg(feature = "cdp")]
@@ -499,7 +572,7 @@ impl App {
             return false;
         };
         let before = FileStamp::capture(&path);
-        if before.is_none() || (!force && before == tab.stamp) {
+        if !force && (before.is_none() || before == tab.stamp) {
             return false;
         }
         #[cfg(feature = "cdp")]
@@ -547,6 +620,7 @@ impl App {
         }
         #[cfg(feature = "cdp")]
         self.cancel_web(index);
+        self.leave_tab();
         let mut body = self.body(source, true);
         let tab = &mut self.tabs[index];
         carry_position(&tab.body, &mut body, &self.password, !self.tokens.is_light);
@@ -620,70 +694,238 @@ impl App {
         };
     }
 
-    pub fn handle_event(&mut self, event: Event) {
+    pub fn modal(&self) -> bool {
+        self.picker.is_some() || self.confirm.is_some()
+    }
+
+    pub fn web_captured(&self) -> bool {
         #[cfg(feature = "cdp")]
-        if self.web_event(&event) {
-            return;
+        if let Some(Body::Web(web, _)) = self.tabs.get(self.active).map(|t| &t.body) {
+            return web.captured();
         }
-        match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
-            Event::Mouse(mouse) => self.handle_mouse(mouse),
+        false
+    }
+
+    fn end_drag(&mut self) {
+        self.divider.cancel();
+        self.text_scrollbar.end();
+        self.selection.clear();
+        match self.tabs.get_mut(self.active).map(|t| &mut t.body) {
+            Some(Body::Visual(v)) => v.state.handle_scrollbar_release(),
+            Some(Body::Html(h)) => h.handle_scrollbar_release(),
+            #[cfg(feature = "cdp")]
+            Some(Body::Web(web, _)) => web.release(),
+            #[cfg(feature = "office")]
+            Some(Body::Office { view: Some(o), .. }) => o.release(),
             _ => {}
         }
     }
 
+    pub fn handle_event(&mut self, event: Event) -> bool {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
+            Event::Mouse(mouse) => {
+                #[cfg(feature = "cdp")]
+                if self.web_mouse(mouse) {
+                    return true;
+                }
+                if mouse.kind == MouseEventKind::Moved {
+                    return false;
+                }
+                self.handle_mouse(mouse);
+            }
+            Event::Paste(text) => self.paste(&text),
+            Event::Resize(..) | Event::FocusLost => self.end_drag(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn paste(&mut self, text: &str) {
+        if let Some(p) = &mut self.picker {
+            let outcome = p.handle_paste(text);
+            return self.picker_outcome(outcome);
+        }
+        if self.confirm.is_some() || self.tree_focus {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let chars = text.chars().filter(|c| !c.is_control());
+        if let Some(query) = &mut self.html_search {
+            query.extend(chars);
+        } else if let Some(v) = tab.body.text_view()
+            && v.search.typing
+        {
+            v.search.query.extend(chars);
+        } else {
+            match &mut tab.body {
+                #[cfg(feature = "office")]
+                Body::Office { view: Some(o), .. } => o.paste(text),
+                Body::Html(state) if state.is_editing_input() => {
+                    let result = state.handle_paste(text);
+                    self.on_html(result, None);
+                }
+                #[cfg(feature = "cdp")]
+                Body::Web(web, _) => web.paste(text),
+                _ => {}
+            }
+        }
+    }
+
+    fn editing(&self) -> bool {
+        match self.tabs.get(self.active).map(|t| &t.body) {
+            Some(Body::Text(v)) => v.search.typing,
+            Some(Body::Visual(v)) => {
+                v.jump.is_some()
+                    || v.toc.is_some()
+                    || v.text.as_ref().is_some_and(|(t, _)| t.search.typing)
+            }
+            Some(Body::Html(h)) => self.html_search.is_some() || h.is_editing_input(),
+            #[cfg(feature = "office")]
+            Some(Body::Office { view: Some(o), .. }) => o.typing().is_some(),
+            _ => false,
+        }
+    }
+
     fn handle_key(&mut self, key: KeyEvent) {
-        if self.picker.is_some() {
-            return self.picker_key(key);
+        let action = chrome_key(key);
+        let code = normalize_ime_key(key).code;
+        let ctrl_c = action == Some(Chrome::Quit) && matches!(code, KeyCode::Char('c' | 'C'));
+        if action == Some(Chrome::Quit) && !ctrl_c {
+            self.quit = true;
+            return;
+        }
+        if let Some(p) = &mut self.picker {
+            let outcome = if ctrl_c {
+                p.cancel()
+            } else {
+                p.handle_key(key)
+            };
+            return self.picker_outcome(outcome);
+        }
+        if let Some(spec) = &self.confirm {
+            match spec.handle_key(key) {
+                ConfirmOutcome::Confirmed => self.quit = true,
+                ConfirmOutcome::Cancelled => self.confirm = None,
+                ConfirmOutcome::Ignored => {}
+            }
+            return;
         }
         self.status.clear();
         self.selection.clear();
-        let body = self.tabs.get_mut(self.active).map(|t| &mut t.body);
-        let editing = match &body {
-            Some(Body::Visual(v)) => v.jump.is_some() || v.toc.is_some(),
-            Some(Body::Html(state)) => state.is_editing_input(),
-            #[cfg(feature = "office")]
-            Some(Body::Office {
-                view: Some(view), ..
-            }) => view.typing().is_some(),
-            _ => false,
-        };
-        if editing && !self.tree_focus {
+        if self.editing() {
+            let key = if ctrl_c { KeyCode::Esc.into() } else { key };
+            if let Some(view) = self.tabs[self.active].body.text_view()
+                && view.search.typing
+            {
+                return view.search_key(key);
+            }
             return self.content_key(key);
         }
-        if let Some(view) = body.and_then(Body::text_view)
-            && view.search.typing
-            && !self.tree_focus
-        {
-            return view.search_key(key);
-        }
-        let key = normalize_ime_key(key);
-        let (ctrl, alt) = (
-            key.modifiers.contains(KeyModifiers::CONTROL),
-            key.modifiers.contains(KeyModifiers::ALT),
-        );
-        match key.code {
-            KeyCode::Char('c' | 'q') if ctrl => self.quit = true,
-            KeyCode::Char('q') if !ctrl && !alt => self.quit = true,
-            KeyCode::Char('w') if ctrl => self.close_tab(),
-            KeyCode::Char('t') if ctrl => {
-                self.picker = Some(ThemePickerState::new(self.catalog.clone(), &self.theme_id));
+        if ctrl_c || code == KeyCode::Esc {
+            #[cfg(feature = "cdp")]
+            if !ctrl_c && self.active < self.tabs.len() && self.cancel_web(self.active) {
+                return;
             }
-            KeyCode::Char('o') if ctrl => (self.show_tree, self.tree_focus) = (true, true),
-            KeyCode::Tab if ctrl => self.cycle_tab(1),
-            KeyCode::BackTab if ctrl => self.cycle_tab(self.tabs.len().saturating_sub(1)),
-            KeyCode::Char(d @ '1'..='9') if alt => self.activate(d as usize - '1' as usize),
-            KeyCode::Tab if self.show_tree => self.tree_focus = !self.tree_focus,
-            KeyCode::Char('b') if !ctrl => {
-                self.show_tree = !self.show_tree;
-                self.tree_focus = self.show_tree;
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                if let Body::Html(h) = &mut tab.body
+                    && (h.pending_script_url().is_some() || !h.search_query().is_empty())
+                {
+                    if h.pending_script_url().is_some() {
+                        h.clear_pending_script_url();
+                    } else {
+                        h.set_search_query("");
+                    }
+                    return;
+                }
+                if let Some(view) = tab.body.text_view()
+                    && !view.search.query.is_empty()
+                {
+                    view.search = Search::default();
+                    return;
+                }
+                #[cfg(feature = "office")]
+                if let Body::Office { view: Some(o), .. } = &mut tab.body
+                    && o.clear_search()
+                {
+                    return;
+                }
+            }
+            if ctrl_c {
+                self.quit = true;
+            } else {
+                self.tree_focus = false;
+                self.end_drag();
+            }
+            return;
+        }
+        match action {
+            Some(Chrome::CloseTab) => return self.close_tab(),
+            Some(Chrome::NextTab) => return self.cycle_tab(1),
+            Some(Chrome::PrevTab) => return self.cycle_tab(self.tabs.len().saturating_sub(1)),
+            Some(Chrome::Tab(i)) => return self.activate(i),
+            Some(Chrome::OpenFiles) => {
+                self.end_drag();
+                (self.show_tree, self.tree_focus) = (true, true);
+                return;
+            }
+            Some(Chrome::ToggleFiles) => return self.toggle_tree(),
+            Some(Chrome::Theme) => {
+                self.end_drag();
+                self.picker = Some(ThemePickerState::new(self.catalog.clone(), &self.theme_id));
+                return;
+            }
+            Some(Chrome::Reload) => {
+                self.reload(self.active, true);
+                return;
             }
             #[cfg(feature = "cdp")]
-            KeyCode::Char('r') if ctrl => {
-                self.reload(self.active, true);
+            Some(Chrome::RichView) if self.web_live() => return self.toggle_web(),
+            Some(Chrome::Browser) if self.web_live() => {
+                if let Some(path) = self.tabs[self.active].path.clone() {
+                    self.open_local(Some(&path));
+                }
+                return;
             }
-            KeyCode::Char('r') if !ctrl && self.tree_focus => self.tree.load(),
-            KeyCode::Char('r') if !ctrl => {
+            _ => {}
+        }
+        #[cfg(feature = "cdp")]
+        if !self.tree_focus
+            && let Some(web) = self.active_web()
+        {
+            web.key(key);
+            return;
+        }
+        let key = normalize_ime_key(key);
+        if !self.tree_focus && key.modifiers == KeyModifiers::CONTROL && code == KeyCode::Char('f')
+        {
+            return self.content_key(KeyCode::Char('/').into());
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return;
+        }
+        match code {
+            KeyCode::Char('q') if !self.web_live() => {
+                self.end_drag();
+                if self.tabs.len() < 2 {
+                    self.quit = true;
+                } else {
+                    self.confirm = Some(ConfirmSpec::standard(
+                        "Quit preview?",
+                        format!("Close all {} tabs?", self.tabs.len()),
+                    ));
+                }
+            }
+            KeyCode::Char('x') if !self.web_live() => self.close_tab(),
+            KeyCode::Tab if self.tree_focus && self.show_tree => self.tree_focus = false,
+            KeyCode::Char('b') => self.toggle_tree(),
+            KeyCode::Char('r') if self.tree_focus => self.tree.load(),
+            KeyCode::Char('r') => {
                 if !self.reload(self.active, true) {
                     self.status = "nothing to reload".into();
                 }
@@ -693,11 +935,14 @@ impl App {
         }
     }
 
-    fn picker_key(&mut self, key: KeyEvent) {
-        let Some(picker) = &mut self.picker else {
-            return;
-        };
-        match picker.handle_key(key) {
+    fn toggle_tree(&mut self) {
+        self.end_drag();
+        self.show_tree = !self.show_tree;
+        self.tree_focus = self.show_tree;
+    }
+
+    fn picker_outcome(&mut self, outcome: ThemePickerOutcome) {
+        match outcome {
             ThemePickerOutcome::PreviewChanged(id) => self.set_theme(&id, false),
             ThemePickerOutcome::Confirmed(id) => self.set_theme(&id, true),
             ThemePickerOutcome::Cancelled { revert_to } => self.set_theme(&revert_to, true),
@@ -734,13 +979,15 @@ impl App {
         if self.tabs.is_empty() {
             return;
         }
-        self.selection.clear();
+        self.leave_tab();
         #[cfg(feature = "cdp")]
         self.cancel_web(self.active);
         self.tabs.remove(self.active);
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
         if self.tabs.is_empty() {
             (self.show_tree, self.tree_focus) = (true, true);
+        } else {
+            self.activate(self.active);
         }
     }
 
@@ -770,7 +1017,6 @@ impl App {
                 }
             }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.open_selected(),
-            KeyCode::Esc => self.tree_focus = false,
             _ => {}
         }
     }
@@ -794,10 +1040,52 @@ impl App {
             return;
         };
         let path = tab.path.clone();
+        if matches!(key.code, KeyCode::Char('O') | KeyCode::F(6))
+            && matches!(tab.body, Body::Visual(_))
+        {
+            self.text_scrollbar.end();
+        }
         match &mut tab.body {
             #[cfg(feature = "cdp")]
-            Body::Html(_) if key.code == KeyCode::F(6) => self.toggle_web(),
+            Body::Html(h)
+                if key.code == KeyCode::F(6)
+                    && !h.is_editing_input()
+                    && self.html_search.is_none() =>
+            {
+                self.toggle_web()
+            }
             Body::Html(state) => {
+                if let Some(query) = &mut self.html_search {
+                    match key.code {
+                        KeyCode::Enter => {
+                            state.set_search_query(std::mem::take(query));
+                            state.jump_to_next_match();
+                            self.html_search = None;
+                        }
+                        KeyCode::Esc => {
+                            self.html_search = None;
+                            state.set_search_query("");
+                        }
+                        KeyCode::Backspace => {
+                            query.pop();
+                        }
+                        _ => query.extend(printable_text_char(key)),
+                    }
+                    return;
+                }
+                if !state.is_editing_input() {
+                    match key.code {
+                        KeyCode::Char('/') => {
+                            self.html_search = Some(String::new());
+                            return;
+                        }
+                        KeyCode::Char('O') if state.pending_script_url().is_some() => {
+                            let url = state.take_pending_script_url().unwrap();
+                            return self.on_html(HtmlPreviewOutcome::OpenUrl(url), None);
+                        }
+                        _ => {}
+                    }
+                }
                 let outcome = state.handle_key(key);
                 self.on_html(outcome, path.as_deref());
             }
@@ -809,11 +1097,9 @@ impl App {
                 if v.source.kind == FileKind::Pdf && v.pdf_key(key, height, &self.password, dark) {
                     return;
                 }
+                let before = v.state.protocol;
                 let outcome = v.state.handle_key(key);
-                if text_mode {
-                    v.state.protocol = TerminalImageProtocol::Halfblock;
-                }
-                self.on_image(outcome, path.as_deref());
+                self.on_image(outcome, path.as_deref(), before);
             }
             Body::Text(view) => view.key(key, height),
             #[cfg(feature = "office")]
@@ -855,9 +1141,7 @@ impl App {
         match outcome {
             HtmlPreviewOutcome::OpenInBrowser => self.open_local(path),
             HtmlPreviewOutcome::OpenUrl(url) if is_openable_url(&url) => {
-                if let Err(err) = open_external_url(&url) {
-                    self.status = format!("cannot open link: {err}");
-                }
+                self.external_url = Some(url);
             }
             HtmlPreviewOutcome::OpenUrl(_) => {
                 self.status = "link blocked: only http(s) and mailto links open".into()
@@ -869,15 +1153,28 @@ impl App {
                     self.copy(&raw);
                 }
             }
-            HtmlPreviewOutcome::Close => self.close_tab(),
+
             _ => {}
         }
     }
 
-    fn on_image(&mut self, outcome: ImagePreviewOutcome, path: Option<&Path>) {
+    fn on_image(
+        &mut self,
+        outcome: ImagePreviewOutcome,
+        path: Option<&Path>,
+        before: TerminalImageProtocol,
+    ) {
         match outcome {
             ImagePreviewOutcome::OpenExternal => self.open_local(path),
-            ImagePreviewOutcome::Close => self.close_tab(),
+            ImagePreviewOutcome::ProtocolChanged => {
+                if let Body::Visual(v) = &mut self.tabs[self.active].body {
+                    v.state.protocol = if self.text_mode {
+                        before
+                    } else {
+                        before.next_within(&[self.caps.protocol, TerminalImageProtocol::Halfblock])
+                    };
+                }
+            }
             _ => {}
         }
     }
@@ -898,6 +1195,22 @@ impl App {
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         let pos = Position::new(mouse.column, mouse.row);
+        if self.confirm.is_some() {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                if self.hits.confirm.ok_button.contains(pos) {
+                    self.quit = true
+                }
+                if self.hits.confirm.cancel_button.contains(pos) {
+                    self.confirm = None;
+                }
+            }
+            return;
+        }
+        if self.picker.is_some()
+            && matches!(mouse.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_))
+        {
+            return;
+        }
         let scroll = match mouse.kind {
             MouseEventKind::ScrollDown => 3,
             MouseEventKind::ScrollUp => -3,
@@ -906,10 +1219,21 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) => return self.mouse_up(pos),
             _ => return,
         };
-        if let (Some(picker), Some(layout)) = (&mut self.picker, &self.hits.picker) {
+        if let Some(picker) = &mut self.picker {
             if scroll != 0 {
+                let entry = if scroll > 0 {
+                    picker.move_down()
+                } else {
+                    picker.move_up()
+                };
+                if let Some(id) = entry.map(|e| e.id.clone()) {
+                    self.set_theme(&id, false);
+                }
                 return;
             }
+            let Some(layout) = &self.hits.picker else {
+                return;
+            };
             match layout.row_at(pos.x, pos.y) {
                 Some(row) => {
                     let id = picker.select_filtered(row).map(|e| e.id.clone());
@@ -926,8 +1250,16 @@ impl App {
             }
             return;
         }
-        if let Some(&(i, _)) = self.hits.tabs.iter().find(|(_, r)| r.contains(pos)) {
+        if scroll == 0
+            && let Some(&(i, _)) = self.hits.tabs.iter().find(|(_, r)| r.contains(pos))
+        {
             return self.activate(i);
+        }
+        if self.show_tree && self.hits.tree.contains(pos) {
+            if self.editing() {
+                self.handle_key(KeyCode::Esc.into());
+            }
+            self.end_drag();
         }
         if scroll == 0 && self.hits.divider.contains(pos) {
             return self.divider.start(0, pos.x, self.hits.tree.width);
@@ -997,7 +1329,9 @@ impl App {
             Body::Html(state) => {
                 let outcome = if scroll != 0 {
                     state.handle_scroll(scroll as i32)
-                } else if self.hits.html.scrollbar.contains(pos) {
+                } else if !self.hits.html.viewport.contains(pos)
+                    || self.hits.html.scrollbar.contains(pos)
+                {
                     state.handle_mouse_click(pos.x, pos.y, &self.hits.html)
                 } else {
                     let scroll_y = usize::from(state.scroll_y());
@@ -1005,19 +1339,23 @@ impl App {
                         .on_down_at(self.hits.html.viewport, pos, scroll_y);
                     HtmlPreviewOutcome::Continue
                 };
+                if outcome == HtmlPreviewOutcome::Close {
+                    return self.close_tab();
+                }
                 self.on_html(outcome, path.as_deref());
             }
             Body::Visual(v) => {
+                let before = v.state.protocol;
                 let outcome = if scroll == 0 {
                     let layout = v.state.last_layout;
                     v.state.handle_mouse_click(pos.x, pos.y, &layout)
                 } else {
                     v.state.handle_scroll(scroll as i32)
                 };
-                if self.text_mode {
-                    v.state.protocol = TerminalImageProtocol::Halfblock;
+                if outcome == ImagePreviewOutcome::Close {
+                    return self.close_tab();
                 }
-                self.on_image(outcome, path.as_deref());
+                self.on_image(outcome, path.as_deref(), before);
             }
             #[cfg(feature = "office")]
             Body::Office {
@@ -1049,6 +1387,14 @@ impl App {
         {
             return view.drag(pos.x);
         }
+        if let Body::Visual(v) = &mut tab.body
+            && (v.text.is_none() || v.toc.is_some())
+        {
+            if v.toc.is_none() {
+                v.state.handle_scrollbar_drag(pos.y);
+            }
+            return;
+        }
         if let Body::Html(state) = &mut tab.body {
             if state.scrollbar_drag.is_dragging() {
                 state.handle_scrollbar_drag(pos.y);
@@ -1069,6 +1415,9 @@ impl App {
     /// Ends a drag: copies a text selection, or clicks the HTML view when the pointer never
     /// moved far enough to start one.
     fn mouse_up(&mut self, pos: Position) {
+        if self.divider.is_dragging() {
+            self.mouse_drag(pos);
+        }
         if let Some(width) = self.divider.end() {
             self.tree_width = width;
             return;
@@ -1082,6 +1431,7 @@ impl App {
         };
         let path = tab.path.clone();
         let scroll = match &mut tab.body {
+            Body::Visual(v) if v.text.is_none() => return v.state.handle_scrollbar_release(),
             Body::Html(state) if state.scrollbar_drag.is_dragging() => {
                 return state.handle_scrollbar_release();
             }
@@ -1101,6 +1451,9 @@ impl App {
             }
         } else if clicked && let Body::Html(state) = &mut tab.body {
             let outcome = state.handle_mouse_click(pos.x, pos.y, &self.hits.html);
+            if outcome == HtmlPreviewOutcome::Close {
+                return self.close_tab();
+            }
             self.on_html(outcome, path.as_deref());
         }
     }
@@ -1116,7 +1469,7 @@ impl App {
     /// A live page is on screen, so the event loop polls it for frames.
     pub fn web_live(&self) -> bool {
         #[cfg(feature = "cdp")]
-        if self.picker.is_none()
+        if !self.modal()
             && let Some(Body::Web(..)) = self.tabs.get(self.active).map(|t| &t.body)
         {
             return true;
@@ -1129,11 +1482,12 @@ impl App {
     #[cfg(feature = "cdp")]
     pub fn poll_web(&mut self) -> bool {
         let mut dirty = false;
+        let modal = self.modal();
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             let Body::Web(web, _) = &mut tab.body else {
                 continue;
             };
-            let hidden = i != self.active || self.picker.is_some();
+            let hidden = i != self.active || modal;
             if hidden || self.tree_focus {
                 web.release();
             }
@@ -1153,8 +1507,11 @@ impl App {
     /// The live page on screen, unless a popup covers it.
     #[cfg(feature = "cdp")]
     pub fn active_web(&mut self) -> Option<&mut WebView> {
+        if self.modal() {
+            return None;
+        }
         match &mut self.tabs.get_mut(self.active)?.body {
-            Body::Web(web, _) if self.picker.is_none() => Some(web),
+            Body::Web(web, _) => Some(web),
             _ => None,
         }
     }
@@ -1220,6 +1577,7 @@ impl App {
             return false;
         }
         self.cancel_web(index);
+        self.leave_tab();
         self.next_id += 1;
         let (req, limit, tx) = (self.next_id, self.max_bytes, self.input.0.clone());
         let tab = &mut self.tabs[index];
@@ -1273,6 +1631,9 @@ impl App {
             return false;
         }
         let visible = index == self.active;
+        if visible {
+            self.leave_tab();
+        }
         let message = match result {
             Ok(web) => {
                 if job.reload {
@@ -1341,89 +1702,26 @@ impl App {
         self.start_web(index, source, stamp, false);
     }
 
-    /// Sends input to the visible live page; false when the viewer handles it as usual (popup
-    /// open, file browser focused, pointer outside the page).
     #[cfg(feature = "cdp")]
-    fn web_event(&mut self, event: &Event) -> bool {
-        if self.picker.is_none()
-            && let Event::Key(key) = event
-            && key.kind != KeyEventKind::Release
-            && key.code == KeyCode::Esc
-            && self.active < self.tabs.len()
-            && self.cancel_web(self.active)
-        {
-            return true;
-        }
-        if matches!(event, Event::FocusLost)
-            && let Some(web) = self.active_web()
-        {
-            web.release();
-        }
-
-        let (tree_focus, dividing) = (self.tree_focus, self.divider.is_dragging());
+    fn web_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let dividing = self.divider.is_dragging();
         let Some(web) = self.active_web() else {
             return false;
         };
-        match event {
-            Event::Key(key) if !tree_focus => {
-                if key.kind != KeyEventKind::Release {
-                    match web::chrome_key(*key) {
-                        Some(action) => self.web_chrome(action),
-                        None => web.key(*key),
-                    }
-                }
-                true
+        let up = matches!(mouse.kind, MouseEventKind::Up(_));
+        if (up && web.captured())
+            || (!dividing
+                && web
+                    .canvas_rect()
+                    .contains(Position::new(mouse.column, mouse.row)))
+        {
+            web.mouse(mouse);
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                self.tree_focus = false;
             }
-            Event::Paste(text) if !tree_focus => {
-                web.paste(text);
-                true
-            }
-            Event::Mouse(mouse)
-                if (matches!(mouse.kind, MouseEventKind::Up(_)) && web.captured())
-                    || (!dividing
-                        && web
-                            .canvas_rect()
-                            .contains(Position::new(mouse.column, mouse.row))) =>
-            {
-                web.mouse(*mouse);
-                if matches!(mouse.kind, MouseEventKind::Down(_)) {
-                    self.tree_focus = false;
-                }
-                true
-            }
-            _ => false,
+            return true;
         }
-    }
-
-    #[cfg(feature = "cdp")]
-    fn web_chrome(&mut self, action: Chrome) {
-        self.status.clear();
-        match action {
-            Chrome::RichView => self.toggle_web(),
-            Chrome::Quit => self.quit = true,
-            Chrome::CloseTab => self.close_tab(),
-            Chrome::NextTab => self.cycle_tab(1),
-            Chrome::PrevTab => self.cycle_tab(self.tabs.len().saturating_sub(1)),
-            Chrome::Tab(i) => self.activate(i),
-            Chrome::OpenFiles => (self.show_tree, self.tree_focus) = (true, true),
-            Chrome::ToggleFiles => {
-                self.show_tree = !self.show_tree;
-                self.tree_focus = self.show_tree;
-            }
-            Chrome::Theme => {
-                self.picker = Some(ThemePickerState::new(self.catalog.clone(), &self.theme_id));
-            }
-            // stdin has no file to re-read: the page reloads its own text.
-            Chrome::Reload => {
-                self.reload(self.active, true);
-            }
-            Chrome::Browser => {
-                let path = self.tabs.get(self.active).and_then(|t| t.path.clone());
-                if path.is_some() {
-                    self.open_local(path.as_deref());
-                }
-            }
-        }
+        false
     }
 }
 
@@ -1469,6 +1767,7 @@ fn carry_position(old: &Body, new: &mut Body, password: &str, dark: bool) {
         (Body::Html(o), Body::Html(n)) => {
             n.set_mode(o.mode());
             n.set_search_query(o.search_query());
+            n.clear_pending_script_url();
             n.set_scroll_y(o.scroll_y());
         }
         (Body::Visual(o), Body::Visual(n)) => {
@@ -1588,7 +1887,9 @@ impl Visual {
     fn pdf_key(&mut self, key: KeyEvent, height: usize, password: &str, dark: bool) -> bool {
         if let Some(digits) = &mut self.jump {
             match key.code {
-                KeyCode::Char(c @ '0'..='9') => digits.push(c),
+                KeyCode::Char(c @ '0'..='9') if printable_text_char(key).is_some() => {
+                    digits.push(c)
+                }
                 KeyCode::Backspace => {
                     digits.pop();
                 }
@@ -1622,6 +1923,7 @@ impl Visual {
         }
         match key.code {
             KeyCode::F(6) => {
+                self.state.handle_scrollbar_release();
                 if self.text.take().is_none()
                     && let Err(err) = self.extract(password, dark)
                 {
@@ -1630,7 +1932,10 @@ impl Visual {
                 }
             }
             KeyCode::Char('g') => self.jump = Some(String::new()),
-            KeyCode::Char('O') if !self.outline.is_empty() => self.toc = Some(0),
+            KeyCode::Char('O') if !self.outline.is_empty() => {
+                self.state.handle_scrollbar_release();
+                self.toc = Some(0);
+            }
             _ => match &mut self.text {
                 Some((view, _)) => view.key(key, height),
                 None => return false,
@@ -1821,7 +2126,7 @@ impl TextView {
 
     fn search_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char(c) => self.search.query.push(c),
+            KeyCode::Char(_) => self.search.query.extend(printable_text_char(key)),
             KeyCode::Backspace => {
                 self.search.query.pop();
             }
@@ -1921,10 +2226,10 @@ mod web_tests {
             Source::new(None, b"<p>old".to_vec(), Some(FileKind::Html)),
             None,
         );
-        let stamp = Some(FileStamp {
-            len: 12,
-            modified: None,
-        });
+        let path = std::env::temp_dir().join(format!("preview-failed-{}.html", std::process::id()));
+        std::fs::write(&path, "<p>replacement").unwrap();
+        let stamp = FileStamp::capture(&path);
+        app.tabs[0].path = Some(path.clone());
         let job = |req, generation| WebJob {
             tab: app.tabs[0].id,
             generation,
@@ -1958,5 +2263,18 @@ mod web_tests {
         assert_eq!(app.tabs[0].stamp, None);
         assert!(matches!(&app.tabs[0].body,Body::Html(state) if state.raw_html()=="<p>old"));
         assert!(app.status.contains("failed load"));
+        app.next_watch_at = Instant::now();
+        assert!(!app.tick() && app.jobs.is_empty());
+        app.max_bytes = 2;
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(!app.status.contains("failed load"));
+        std::fs::write(&path, "<p>newer").unwrap();
+        app.next_watch_at = Instant::now();
+        assert!(app.tick());
+        assert_eq!(app.tabs[0].failed, FileStamp::capture(&path));
+        std::fs::remove_file(path).unwrap();
     }
 }

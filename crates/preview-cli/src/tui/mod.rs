@@ -9,6 +9,7 @@ mod web;
 mod worker;
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io::{self, BufWriter, IsTerminal, Stdout, Write};
 use std::path::Path;
 use std::sync::mpsc::RecvTimeoutError;
@@ -16,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use bitefoundry_media::win_console::{register_event_consumer, take_buffered_events};
 use bitefoundry_media::{
     ActivePixelGraphic, KittyImageIds, PixelLayerTracker, TerminalGraphicsCaps,
     clamp_pixel_rect_above_status, flush_and_reset_always_update, mark_always_update_rects,
@@ -27,12 +29,12 @@ use bitefoundry_theme::{
     probe_terminal_brightness, resolve_auto_theme_id, shared_themes_dir,
 };
 use bitefoundry_tui_chrome::{
-    EventReader, FramePacer, SafeCursorBackend, SyncGuard, TerminalGuard, TerminalOptions,
-    earliest_deadline, install_panic_hook, refresh_cell_px_paused, register_panic_cleanup,
-    run_with_suspended_tui,
+    EventReader, FramePacer, PasteBurstDetector, SafeCursorBackend, SyncGuard, TerminalGuard,
+    TerminalOptions, earliest_deadline, event_invalidates_hitmap, install_panic_hook,
+    refresh_cell_px_paused, register_panic_cleanup, run_with_suspended_tui,
 };
 use bitefoundry_tui_preview::PixelLayerPlacement;
-use crossterm::event::{self, Event};
+use crossterm::event::{self, Event, MouseEventKind};
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
 use ratatui::{Terminal, Viewport};
@@ -78,6 +80,7 @@ fn resize<B: Backend>(terminal: &mut Terminal<B>, cols: u16, rows: u16) -> Resul
 pub fn run(args: TuiArgs) -> Result<()> {
     let text_mode = args.text_ui || args.mode == Mode::Text;
     let mut app = App::new(&args)?;
+    let _consumer = register_event_consumer();
     let tty_input = io::stdin().is_terminal();
     // Probed once, before raw mode: a later OSC 11 reply would race with key input.
     let no_color = is_no_color_env();
@@ -120,6 +123,9 @@ pub fn run(args: TuiArgs) -> Result<()> {
     };
     *KITTY.lock().unwrap() = Some(KittyImageIds::new(passthrough));
     app.set_graphics(caps, passthrough, text_mode);
+    for ev in take_buffered_events() {
+        app.input.0.send(Input::Terminal(ev))?;
+    }
     // Piped stdin is the document, so keys are read synchronously from the terminal instead.
     let events = if tty_input {
         let tx = app.input.0.clone();
@@ -158,6 +164,8 @@ fn event_loop(
     let mut web_shown = None;
     let mut pacer = FramePacer::default();
     let mut dirty = true;
+    let mut hitmap_dirty = true;
+    let mut queued = VecDeque::new();
     while !app.quit {
         let now = Instant::now();
         let frame_at = pacer.next_render_deadline(now);
@@ -165,6 +173,10 @@ fn event_loop(
             draw(terminal, app, &mut tracker, &mut web_shown)?;
             pacer.mark_rendered(now);
             dirty = std::mem::take(&mut app.redraw);
+            hitmap_dirty = dirty;
+            if dirty {
+                continue;
+            }
         }
         // Wake for the next frame, the file watch, a background render or a live page's next
         // frame, whichever is first.
@@ -177,31 +189,64 @@ fn event_loop(
         )
         .unwrap_or(app.next_watch_at);
         let timeout = deadline.saturating_duration_since(Instant::now());
-        let event = next_input(events.is_some(), app, timeout)?;
-        match event {
+        let read = |wait| next_input(events.is_some(), app, wait);
+        if queued.is_empty()
+            && let Some(input) = read(timeout)?
+        {
+            if cfg!(windows) {
+                burst(input, || read(Duration::ZERO), &mut queued)?;
+            } else {
+                queued.push_back(input);
+            }
+        }
+        let event = queued.pop_front();
+        if let Some(Input::Terminal(ev)) = &event
+            && needs_coordinates(app, ev)
+            && (promote_selection(app, ev) || hitmap_dirty)
+        {
+            draw(terminal, app, &mut tracker, &mut web_shown)?;
+            pacer.mark_rendered(Instant::now());
+            dirty = std::mem::take(&mut app.redraw);
+            hitmap_dirty = dirty;
+        }
+        let changed = match event {
             #[cfg(feature = "cdp")]
-            Some(Input::Ready(req)) => dirty |= app.finish_web(req),
+            Some(Input::Ready(req)) => app.finish_web(req),
             Some(Input::Terminal(Event::Resize(w, h))) => {
                 resize(terminal, w, h)?;
                 let (caps, passthrough) = (&mut app.caps, app.passthrough);
-                match events {
-                    Some(reader) => refresh_cell_px_paused(Some(reader), guard, || {
-                        refresh_cell_pixel_size_with_passthrough(caps, passthrough)
-                    }),
-                    None => refresh_cell_pixel_size_with_passthrough(caps, passthrough),
-                };
-                dirty = true;
+                refresh_cell_px_paused(events, guard, || {
+                    refresh_cell_pixel_size_with_passthrough(caps, passthrough)
+                });
+                // The reader injects preserved records before resume. Direct poll has no reader.
+                if events.is_none() {
+                    for ev in take_buffered_events() {
+                        app.input.0.send(Input::Terminal(ev))?;
+                    }
+                }
+                app.handle_event(Event::Resize(w, h))
             }
-            Some(Input::Terminal(event)) => {
-                app.handle_event(event);
-                dirty = true;
+            Some(Input::Terminal(ev)) => {
+                let invalid = event_invalidates_hitmap(&ev)
+                    || matches!(&ev, Event::Key(_) | Event::Paste(_))
+                    || matches!(&ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_)));
+                let handled = app.handle_event(ev);
+                dirty |= handled;
+                handled && invalid
             }
-            None => dirty |= app.tick(),
-        }
-        dirty |= app.poll_renders();
+            None => false,
+        };
+        let changed = changed | app.tick() | app.poll_renders();
+        hitmap_dirty |= changed;
+        dirty |= changed;
         #[cfg(feature = "cdp")]
         {
             dirty |= app.poll_web();
+        }
+        if let Some(url) = app.external_url.take()
+            && let Err(err) = bitefoundry_runtime::desktop::open_external_url(&url)
+        {
+            app.status = format!("cannot open link: {err}");
         }
         if let Some(osc52) = app.clipboard.take() {
             let mut out = io::stdout();
@@ -215,9 +260,51 @@ fn event_loop(
             });
             (tracker, web_shown) = (PixelLayerTracker::default(), None);
             app.handed_off(name, status);
+            hitmap_dirty = true;
             dirty = true;
         }
     }
+    Ok(())
+}
+
+// A fast drag can arrive as Down and a distant Up with no intermediate move.
+fn promote_selection(app: &mut App, ev: &Event) -> bool {
+    if let Event::Mouse(m) = ev
+        && m.kind == MouseEventKind::Up(event::MouseButton::Left)
+        && app.selection.is_pending()
+    {
+        return app.selection.on_drag((m.column, m.row).into());
+    }
+    false
+}
+
+fn needs_coordinates(app: &App, ev: &Event) -> bool {
+    let Event::Mouse(mouse) = ev else {
+        return false;
+    };
+    event_invalidates_hitmap(ev)
+        || (matches!(mouse.kind, MouseEventKind::Up(_)) && !app.web_captured())
+}
+
+// Classify the whole ready run before dispatching its first key. Preserve the boundary event.
+fn burst(
+    first: Input,
+    mut read: impl FnMut() -> Result<Option<Input>>,
+    out: &mut VecDeque<Input>,
+) -> Result<()> {
+    let mut detector = PasteBurstDetector::new();
+    let mut input = Some(first);
+    while let Some(Input::Terminal(Event::Key(key))) = &input
+        && PasteBurstDetector::is_candidate_key(key)
+    {
+        detector.push(*key);
+        input = read()?;
+    }
+    match detector.into_paste_or_keys() {
+        Ok(text) => out.push_back(Input::Terminal(Event::Paste(text))),
+        Err(keys) => out.extend(keys.into_iter().map(|key| Input::Terminal(Event::Key(key)))),
+    }
+    out.extend(input);
     Ok(())
 }
 
@@ -226,6 +313,9 @@ fn next_input(channel: bool, app: &App, timeout: Duration) -> Result<Option<Inpu
     let waiting = !app.jobs.is_empty();
     #[cfg(not(feature = "cdp"))]
     let waiting = false;
+    if !channel && let Ok(ev) = app.input.1.try_recv() {
+        return Ok(Some(ev));
+    }
     if !channel && !waiting {
         return Ok(event::poll(timeout)?
             .then(event::read)
@@ -235,9 +325,6 @@ fn next_input(channel: bool, app: &App, timeout: Duration) -> Result<Option<Inpu
     let wait = if channel {
         timeout
     } else {
-        if let Ok(ready) = app.input.1.try_recv() {
-            return Ok(Some(ready));
-        }
         if event::poll(Duration::ZERO)? {
             return Ok(Some(Input::Terminal(event::read()?)));
         }
@@ -268,16 +355,11 @@ fn draw(
     view::draw(&mut terminal.get_frame(), app, &active, &mut placements);
     let (desired, deferred) = plan_graphics(placements, prefix.as_deref(), size.width, size.height);
     #[cfg(feature = "cdp")]
-    let web_slot = {
-        let (content, caps) = (app.hits.content, app.caps);
-        app.active_web()
-            .and_then(|web| {
-                web.prepare(content, &caps);
-                let rect = web.canvas_rect();
-                (!rect.is_empty()).then_some(rect)
-            })
-            .map(|rect| (app.tabs[app.active].id, rect, caps))
-    };
+    let web_slot = app
+        .active_web()
+        .map(|web| web.canvas_rect())
+        .filter(|rect| !rect.is_empty())
+        .map(|rect| (app.tabs[app.active].id, rect, app.caps));
     #[cfg(not(feature = "cdp"))]
     let web_slot: Option<WebSlot> = None;
     // The page moved, resized, switched tabs or went away: delete its bands and repaint its cells.
@@ -843,6 +925,29 @@ mod tests {
     }
 
     #[cfg(feature = "office")]
+    #[test]
+    fn docx_paste_preserves_altgr_and_cancels_with_ctrl_c() {
+        let mut app = app();
+        let doc = bitefoundry_docx::MarkdownDoc {
+            blocks: vec![],
+            footnotes: vec![],
+        };
+        let bytes = bitefoundry_docx::DocxDocument::from_markdown_doc_bytes(&doc).unwrap();
+        app.open_path(&temp("paste.docx", &bytes), None);
+        type_text(&mut app, "/");
+        app.handle_event(Event::Paste("qx/n".into()));
+        press(
+            &mut app,
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        press(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert!(screen(&mut app).contains("/qx/n@▏"));
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!app.quit && !screen(&mut app).contains("qx/n"));
+    }
+
+    #[cfg(feature = "office")]
     fn workbook() -> Vec<u8> {
         const NS: &str = r#"xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main""#;
         const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -1096,6 +1201,364 @@ mod tests {
         (col as u16, row as u16)
     }
 
+    fn key_event(code: KeyCode) -> super::Input {
+        super::Input::Terminal(Event::Key(code.into()))
+    }
+
+    #[test]
+    fn both_input_paths_classify_paste_before_shortcuts_and_preserve_the_boundary() {
+        use super::Input::Terminal;
+        for channel in [true, false] {
+            let mut app = app();
+            app.open_piped(
+                Source::new(None, b"hello".to_vec(), Some(FileKind::Text)),
+                None,
+            );
+            for code in [
+                KeyCode::Char('q'),
+                KeyCode::Enter,
+                KeyCode::Char('x'),
+                KeyCode::Left,
+                KeyCode::Down,
+            ] {
+                app.input.0.send(key_event(code)).unwrap();
+            }
+            let mut out = super::VecDeque::new();
+            let read = || super::next_input(channel, &app, Duration::ZERO);
+            super::burst(read().unwrap().unwrap(), read, &mut out).unwrap();
+            assert_eq!(out.len(), 2);
+            let Some(Terminal(paste @ Event::Paste(_))) = out.pop_front() else {
+                panic!()
+            };
+            assert_eq!(paste, Event::Paste("q\nx".into()));
+            assert!(
+                matches!(out.pop_front(),Some(Terminal(Event::Key(k))) if k.code==KeyCode::Left)
+            );
+            assert!(
+                matches!(read().unwrap(),Some(Terminal(Event::Key(k))) if k.code==KeyCode::Down)
+            );
+            app.handle_event(paste.clone());
+            assert!(!app.quit && app.tabs.len() == 1);
+            type_text(&mut app, "/");
+            app.handle_event(paste);
+            press(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+            press(&mut app, KeyCode::Char('b'), KeyModifiers::ALT);
+            press(
+                &mut app,
+                KeyCode::Char('@'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            );
+            assert_eq!(app.tabs[0].body.text_view().unwrap().search.query, "qx@");
+            press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(!app.quit && !app.tabs[0].body.text_view().unwrap().search.typing);
+            press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(app.quit);
+        }
+        let mut out = super::VecDeque::new();
+        super::burst(key_event(KeyCode::Enter), || Ok(None), &mut out).unwrap();
+        assert!(matches!(out.pop_front(),Some(Terminal(Event::Key(k))) if k.code==KeyCode::Enter));
+    }
+
+    #[test]
+    fn common_shortcuts_and_tree_tab_do_not_steal_document_links() {
+        let mut app = app();
+        for _ in 0..3 {
+            app.open_piped(
+                Source::new(
+                    None,
+                    br#"<a href="https://example.org">link</a>"#.to_vec(),
+                    Some(FileKind::Html),
+                ),
+                None,
+            );
+        }
+        for (code, mods, index) in [
+            (KeyCode::PageDown, KeyModifiers::CONTROL, 0),
+            (KeyCode::PageUp, KeyModifiers::CONTROL, 2),
+            (KeyCode::Left, KeyModifiers::ALT, 1),
+            (KeyCode::Right, KeyModifiers::ALT, 2),
+            (KeyCode::Char('2'), KeyModifiers::ALT, 1),
+            (KeyCode::BackTab, KeyModifiers::CONTROL, 0),
+            (KeyCode::Tab, KeyModifiers::CONTROL, 1),
+        ] {
+            press(&mut app, code, mods);
+            assert_eq!(app.active, index);
+        }
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(app.tree_focus && app.show_tree);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(!app.tree_focus);
+        screen(&mut app);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(matches!(&app.tabs[1].body,Body::Html(h) if h.session.focused_control==Some(0)));
+        assert!(!app.tree_focus);
+        type_text(&mut app, "/abc");
+        mouse(&mut app, MouseEventKind::ScrollDown, 1, 4);
+        assert!(app.tree_focus && app.html_search.is_none());
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(app.tree_focus);
+        mouse(&mut app, MouseEventKind::ScrollDown, 3, 0);
+        assert_eq!(app.active, 1);
+    }
+
+    #[test]
+    fn rich_search_and_input_keep_text_while_global_quit_wins() {
+        for (kind, body) in [
+            (FileKind::Html, "<p>needle needle</p>"),
+            (FileKind::Markdown, "# needle needle"),
+        ] {
+            let mut app = app();
+            app.open_piped(
+                Source::new(None, body.as_bytes().to_vec(), Some(kind)),
+                None,
+            );
+            let text = screen(&mut app);
+            assert!(
+                text.contains("/ search") && !text.contains("o open") && !text.contains("✕ Esc"),
+                "{text}"
+            );
+            press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+            app.handle_event(Event::Paste("needle".into()));
+            assert!(screen(&mut app).contains("/needle▏"));
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let text = screen(&mut app);
+            assert!(text.contains("1/2 matches"), "{text}");
+            type_text(&mut app, "n");
+            assert!(screen(&mut app).contains("2/2 matches"));
+            type_text(&mut app, "N");
+            assert!(screen(&mut app).contains("1/2 matches"));
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert!(screen(&mut app).contains("/ search"));
+            type_text(&mut app, "/qx/n");
+            assert_eq!(app.html_search.as_deref(), Some("qx/n"));
+            press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(!app.quit && app.html_search.is_none());
+            type_text(&mut app, "/");
+            press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            assert!(app.quit);
+        }
+        let mut app = app();
+        app.open_piped(
+            Source::new(
+                None,
+                br#"<input type="text"/>"#.to_vec(),
+                Some(FileKind::Html),
+            ),
+            None,
+        );
+        screen(&mut app);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        type_text(&mut app, "qx/n");
+        app.handle_event(Event::Paste("abc".into()));
+        assert!(screen(&mut app).contains("qx/nabc"));
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(matches!(&app.tabs[0].body,Body::Html(h) if !h.is_editing_input()));
+        assert!(!app.quit);
+    }
+
+    #[cfg(feature = "html-js")]
+    #[test]
+    fn script_url_requires_explicit_uppercase_o_on_the_originating_tab() {
+        let mut app = app();
+        let html = br#"<button onclick="window.open('https://example.org/script')">Visit</button>"#;
+        let path = temp("button.html", html);
+        app.open_path(&path, None);
+        screen(&mut app);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        let request = |app: &mut App| {
+            press(app, KeyCode::Enter, KeyModifiers::NONE);
+            let text = screen(app);
+            assert!(
+                text.contains("O open  Esc dismiss  https://example.org/script"),
+                "{text}"
+            );
+            assert!(app.external_url.is_none());
+        };
+        request(&mut app);
+        type_text(&mut app, "O");
+        assert_eq!(
+            app.external_url.take().as_deref(),
+            Some("https://example.org/script")
+        );
+        assert!(!screen(&mut app).contains("Esc dismiss"));
+        request(&mut app);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!screen(&mut app).contains("Esc dismiss"));
+        request(&mut app);
+        app.open_piped(
+            Source::new(None, b"other".to_vec(), Some(FileKind::Text)),
+            None,
+        );
+        press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+        assert!(!screen(&mut app).contains("Esc dismiss"));
+        request(&mut app);
+        type_text(&mut app, "r");
+        assert!(!screen(&mut app).contains("Esc dismiss") && app.external_url.is_none());
+    }
+
+    #[test]
+    fn modal_isolation_theme_wheel_and_early_quit() {
+        let mut app = app();
+        app.set_theme_catalog(bitefoundry_theme::discover_themes(&[]), "midnight-dark");
+        for _ in 0..2 {
+            app.open_piped(
+                Source::new(None, b"one\ntwo".to_vec(), Some(FileKind::Text)),
+                None,
+            );
+        }
+        screen(&mut app);
+        type_text(&mut app, "q");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 2, 0);
+        assert!(app.confirm.is_some() && app.active == 1);
+        app.handle_event(Event::Paste("y".into()));
+        assert!(!app.quit);
+        type_text(&mut app, "n");
+        assert!(!app.modal());
+        press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 9, 8);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 9, 8);
+        assert!(app.clipboard.is_none());
+        let text = screen(&mut app);
+        assert!(text.contains("Apply") && !text.contains("Save"), "{text}");
+        let picker = app.picker.as_ref().unwrap();
+        let before = picker.selected;
+        let kind = if before > 0 {
+            MouseEventKind::ScrollUp
+        } else {
+            MouseEventKind::ScrollDown
+        };
+        mouse(&mut app, kind, 10, 10);
+        let picker = app.picker.as_ref().unwrap();
+        assert_ne!(picker.selected, before);
+        assert_eq!(
+            picker.selected_entry().unwrap().tokens.bg_canvas,
+            app.tokens.bg_canvas
+        );
+        app.handle_event(Event::Paste("qx".into()));
+        assert_eq!(app.picker.as_ref().unwrap().query, "qx");
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!app.quit && !app.modal());
+        type_text(&mut app, "q");
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!app.quit && !app.modal());
+        type_text(&mut app, "q");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn protocol_cycles_once_and_scrollbar_releases_on_up_and_overlay() {
+        use bitefoundry_media::{TerminalGraphicsCaps, TerminalImageProtocol as P};
+        let mut app = app();
+        let caps = TerminalGraphicsCaps {
+            protocol: P::Kitty,
+            ..Default::default()
+        };
+        app.set_graphics(caps, false, false);
+        app.open_path(&temp("book.pdf", &book_pdf()), None);
+        let text = screen(&mut app);
+        assert!(!text.contains("Esc/q/v") && !text.contains("✕ Esc"));
+        let Body::Visual(v) = &app.tabs[0].body else {
+            panic!()
+        };
+        let button = v.state.last_layout.protocol_button;
+        assert!(!button.is_empty(), "{text}");
+        type_text(&mut app, "p");
+        assert!(matches!(&app.tabs[0].body,Body::Visual(v) if v.state.protocol==P::Halfblock));
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            button.x,
+            button.y,
+        );
+        let Body::Visual(v) = &mut app.tabs[0].body else {
+            panic!()
+        };
+        assert_eq!(v.state.protocol, P::Kitty);
+        let bar = ratatui::layout::Rect::new(65, 3, 1, 10);
+        v.state.last_layout.v_scrollbar = bar;
+        v.state.last_layout.v_scrollbar_geom =
+            Some(bitefoundry_tui_mouse::ScrollbarGeom::new(bar, 100, 10, 0));
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 65, 3);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 65, 8);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 65, 8);
+        assert!(
+            matches!(&app.tabs[0].body,Body::Visual(v) if v.state.pan_y>0&&!v.state.scrollbar_drag.is_dragging())
+        );
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 65, 3);
+        type_text(&mut app, "O");
+        assert!(
+            matches!(&app.tabs[0].body,Body::Visual(v) if v.toc.is_some()&&!v.state.scrollbar_drag.is_dragging())
+        );
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!app.quit);
+        app.set_graphics(Default::default(), false, true);
+        screen(&mut app);
+        type_text(&mut app, "p");
+        assert!(
+            matches!(&app.tabs[0].body,Body::Visual(v) if v.state.protocol==P::Halfblock&&v.state.last_layout.protocol_button.is_empty())
+        );
+    }
+
+    #[test]
+    fn fast_selection_syncs_before_release_and_resets_on_reload_resize_and_push() {
+        let mut app = app();
+        app.open_path(&temp("fast.txt", b"alpha\nbeta\ngamma"), None);
+        screen(&mut app);
+        let pane = app.hits.text;
+        let event = |kind, dx, dy| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: pane.x + dx,
+                row: pane.y + dy,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        assert!(!app.handle_event(event(MouseEventKind::Moved, 0, 0)));
+        let down = event(MouseEventKind::Down(MouseButton::Left), 0, 0);
+        let up = event(MouseEventKind::Up(MouseButton::Left), 4, 2);
+        assert!(super::needs_coordinates(&app, &down));
+        assert!(super::needs_coordinates(
+            &app,
+            &event(MouseEventKind::ScrollDown, 1, 1)
+        ));
+        assert!(!super::needs_coordinates(
+            &app,
+            &Event::Key(KeyCode::Down.into())
+        ));
+        app.handle_event(down.clone());
+        screen(&mut app);
+        app.handle_event(event(MouseEventKind::Drag(MouseButton::Left), 3, 1));
+        if super::needs_coordinates(&app, &up) {
+            screen(&mut app);
+        }
+        app.handle_event(up);
+        assert_eq!(app.selection.selected_text().unwrap(), "alpha\nbeta\ngamma");
+        assert!(app.clipboard.take().is_some());
+        app.handle_event(down.clone());
+        let up = event(MouseEventKind::Up(MouseButton::Left), 4, 2);
+        assert!(super::promote_selection(&mut app, &up));
+        screen(&mut app);
+        app.handle_event(up);
+        assert_eq!(app.selection.selected_text().unwrap(), "alpha\nbeta\ngamma");
+        assert!(app.clipboard.take().is_some());
+        app.next_watch_at = Instant::now();
+        let path = app.tabs[0].path.clone().unwrap();
+        std::fs::write(path, "updated").unwrap();
+        assert!(app.tick());
+        assert!(!app.selection.is_active_or_selected());
+        app.handle_event(down.clone());
+        app.handle_event(Event::Resize(70, 2));
+        assert!(!app.selection.is_pending());
+        app.handle_event(down);
+        app.open_piped(
+            Source::new(None, b"next".to_vec(), Some(FileKind::Text)),
+            None,
+        );
+        assert!(!app.selection.is_pending());
+    }
+
     #[test]
     fn markdown_and_html_open_as_rich_text_and_close_like_images() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"/>"#;
@@ -1109,9 +1572,28 @@ mod tests {
                 .all(|t| matches!(t.body, Body::Html(_)))
         );
         assert!(matches!(app.tabs[2].body, Body::Visual(_)));
-        for _ in 0..3 {
-            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        }
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        type_text(&mut app, "vq");
+        assert!(app.confirm.is_some() && !app.quit && app.tabs.len() == 3);
+        assert!(screen(&mut app).contains("Quit preview?"));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        press(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.tabs.len(), 2);
+        screen(&mut app);
+        let close = app.hits.html.close_button;
+        assert!(!close.is_empty());
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            close.x,
+            close.y,
+        );
+        assert_eq!(app.tabs.len(), 1);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.tabs.len(), 1);
+        type_text(&mut app, "x");
         assert!(app.tabs.is_empty());
         assert!(
             app.show_tree && app.tree_focus,
@@ -1315,14 +1797,40 @@ mod tests {
         assert_eq!(app.jobs.len(), 1);
         assert!(matches!(app.tabs[0].body, Body::Html(_)));
         complete(&mut app);
-        app.show_tree = true;
+        type_text(&mut app, "qx");
+        assert!(app.web_live() && !app.quit && app.tabs.len() == 2);
+        screen(&mut app);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 2, 3);
+        let up = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 82,
+            row: 20,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.web_captured() && !super::needs_coordinates(&app, &up));
+        app.handle_event(up);
+        assert!(!app.web_captured());
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 2, 3);
+        press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        app.poll_web();
+        assert!(!app.web_captured() && !app.web_live());
+        assert!(matches!(&app.tabs[0].body,Body::Web(web,_) if web.paused()));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.poll_web();
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(app.tree_focus && app.show_tree);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         screen(&mut app);
         let x = app.hits.divider.x;
         mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, 3);
         mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x - 4, 3);
         assert_eq!(app.tree_width, 30);
+        screen(&mut app);
+        assert_eq!(app.active_web().unwrap().canvas_rect().x, 30);
         mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x - 4, 3);
         assert_eq!(app.tree_width, 26);
+        screen(&mut app);
+        assert_eq!(app.active_web().unwrap().canvas_rect().x, 26);
         std::fs::write(&path, b"<html>changed</html>").unwrap();
         press(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
         assert_eq!(app.tabs[0].generation, 0);
@@ -1342,6 +1850,12 @@ mod tests {
             None,
         );
         press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+        assert!(app.jobs.is_empty() && !app.web_live());
+        press(&mut app, KeyCode::PageDown, KeyModifiers::CONTROL);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.jobs.len(), 1);
+        press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+        app.stop_web();
         assert!(app.jobs.is_empty() && !app.web_live());
         std::fs::remove_file(path).unwrap();
     }
