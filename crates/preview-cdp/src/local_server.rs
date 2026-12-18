@@ -5,20 +5,23 @@ use anyhow::{Context as _, Result, bail};
 use bitefoundry_runtime::path_scope::{PathScope, check_unlinked};
 use bitefoundry_runtime::safe_text::is_windows_reserved_name;
 use bitefoundry_runtime::util::{constant_time_eq, hex_encode};
-use preview_core::io::{
-    is_unc_path, open_regular_file, read_bounded, read_regular_bounded, reject_unsafe_windows_path,
-};
+use preview_core::io::{is_unc_path, open_regular_file, reject_unsafe_windows_path};
 use rand::RngCore as _;
-use std::io::{self, Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::thread::{self, JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
+
+const MAX_WORKERS: usize = 16;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Largest single non-entry asset (32 MiB).
 pub(crate) const MAX_SUBRESOURCE_BYTES: u64 = 32 * 1024 * 1024;
-/// Largest total of non-entry assets served in one session (128 MiB).
+/// Largest total of non-entry assets sent per document load (128 MiB).
 pub(crate) const MAX_TOTAL_SUBRESOURCE_BYTES: u64 = 128 * 1024 * 1024;
 const OFFLINE_CSP: &str = "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; \
 connect-src 'self' data: blob:;";
@@ -53,30 +56,68 @@ const ASSET_TYPES: [(&str, &str); 22] = [
 /// A loopback listener whose accept loop stops when dropped.
 pub(crate) struct Listener {
     port: u16,
-    stop: Arc<AtomicBool>,
+    stop: mpsc::Sender<Option<ThreadId>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Listener {
-    /// Binds `127.0.0.1:0` and hands every accepted connection to `on_connect`.
-    pub(crate) fn start(
-        make: impl FnOnce(u16) -> Box<dyn Fn(TcpStream) + Send>,
-    ) -> io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+    pub(crate) fn blackhole() -> io::Result<Self> {
+        Self::start(TcpListener::bind("127.0.0.1:0")?, None)
+    }
+
+    fn start(listener: TcpListener, site: Option<Arc<Site>>) -> io::Result<Self> {
         let port = listener.local_addr()?.port();
-        let on_connect = make(port);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let thread = std::thread::Builder::new()
+        let (stop, events) = mpsc::channel();
+        let done = stop.clone();
+        let thread = thread::Builder::new()
             .name("preview-cdp-listener".into())
             .spawn(move || {
-                for stream in listener.incoming() {
-                    if stopped.load(Ordering::SeqCst) {
-                        break;
+                let mut workers = HashMap::<ThreadId, (Weak<TcpStream>, JoinHandle<()>)>::new();
+                loop {
+                    // At capacity leave connections queued in the OS until a worker exits.
+                    let event = if workers.len() == MAX_WORKERS {
+                        events.recv().ok()
+                    } else {
+                        events.try_recv().ok()
+                    };
+                    match event {
+                        Some(None) => break,
+                        Some(Some(id)) => {
+                            if let Some((_, worker)) = workers.remove(&id) {
+                                let _ = worker.join();
+                            }
+                            continue;
+                        }
+                        None => {}
                     }
-                    if let Ok(stream) = stream {
-                        on_connect(stream);
+                    let Ok((stream, _)) = listener.accept() else {
+                        continue;
+                    };
+                    let deadline = Instant::now() + REQUEST_TIMEOUT;
+                    let Some(site) = site.clone() else { continue };
+                    let epoch = site.epoch();
+                    let stream = Arc::new(stream);
+                    let socket = Arc::downgrade(&stream);
+                    let done = done.clone();
+                    if let Ok(worker) = thread::Builder::new()
+                        .name("preview-cdp-http".into())
+                        .spawn(move || {
+                            let _ = site.serve(&stream, deadline, epoch);
+                            let _ = done.send(Some(thread::current().id()));
+                        })
+                    {
+                        workers.insert(worker.thread().id(), (socket, worker));
                     }
+                }
+                drop(listener);
+                for (socket, worker) in workers.values() {
+                    if let Some(socket) = socket.upgrade() {
+                        let _ = socket.shutdown(Shutdown::Both);
+                        worker.thread().unpark();
+                    }
+                }
+                for (_, worker) in workers.into_values() {
+                    let _ = worker.join();
                 }
             })?;
         Ok(Self {
@@ -93,9 +134,11 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // Wake the blocking accept so the loop sees the flag.
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        // Wake either a slot wait or a blocking accept.
+        let _ = self.stop.send(None);
+        // When the slot wake wins, Windows can otherwise retry the closed port for seconds.
+        let addr = ([127, 0, 0, 1], self.port).into();
+        let _ = TcpStream::connect_timeout(&addr, crate::session::CLOSE_GRACE);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -121,7 +164,7 @@ struct Site {
     entry_max_bytes: u64,
     offline: bool,
     budget: Budget,
-    used: AtomicU64,
+    used: Mutex<Arc<AtomicU64>>,
     host: String,
     origin: String,
     token: String,
@@ -130,7 +173,9 @@ struct Site {
 struct Response {
     status: u16,
     content_type: &'static str,
-    body: Vec<u8>,
+    body: Box<dyn Read>,
+    len: u64,
+    charge: Option<Arc<AtomicU64>>,
 }
 
 impl Response {
@@ -138,7 +183,9 @@ impl Response {
         Self {
             status,
             content_type: "text/plain; charset=utf-8",
-            body: reason(status).as_bytes().to_vec(),
+            body: Box::new(reason(status).as_bytes()),
+            len: reason(status).len() as u64,
+            charge: None,
         }
     }
 }
@@ -157,7 +204,7 @@ fn reason(status: u16) -> &'static str {
 /// The running document server: `http://127.0.0.1:<port>/<token>/…`.
 pub(crate) struct LocalServer {
     listener: Listener,
-    token: String,
+    site: Arc<Site>,
     entry_path: String,
 }
 
@@ -203,30 +250,23 @@ impl LocalServer {
         let mut secret = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut secret);
         let token = hex_encode(secret);
-        let site_token = token.clone();
-        let listener = Listener::start(move |port| {
-            let site = Arc::new(Site {
-                raw_root,
-                scope,
-                entry,
-                entry_max_bytes,
-                offline,
-                budget,
-                used: AtomicU64::new(0),
-                host: format!("127.0.0.1:{port}"),
-                origin: format!("http://127.0.0.1:{port}"),
-                token: site_token,
-            });
-            Box::new(move |stream| {
-                let site = site.clone();
-                let _ = std::thread::Builder::new()
-                    .name("preview-cdp-http".into())
-                    .spawn(move || site.serve(stream));
-            })
-        })?;
-        Ok(Self {
-            listener,
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let site = Arc::new(Site {
+            raw_root,
+            scope,
+            entry,
+            entry_max_bytes,
+            offline,
+            budget,
+            used: Mutex::default(),
+            host: format!("127.0.0.1:{port}"),
+            origin: format!("http://127.0.0.1:{port}"),
             token,
+        });
+        Ok(Self {
+            listener: Listener::start(listener, Some(site.clone()))?,
+            site,
             entry_path,
         })
     }
@@ -236,61 +276,111 @@ impl LocalServer {
     }
 
     pub(crate) fn token(&self) -> &str {
-        &self.token
+        &self.site.token
+    }
+
+    pub(crate) fn begin_load(&self) {
+        *self.site.used.lock().unwrap_or_else(|e| e.into_inner()) = Arc::default();
     }
 
     /// `http://127.0.0.1:<port>/<token>/`, the only URL prefix this server answers.
     pub(crate) fn prefix(&self) -> String {
-        format!("http://127.0.0.1:{}/{}/", self.port(), self.token)
+        format!("http://127.0.0.1:{}/{}/", self.port(), self.token())
     }
 
     pub(crate) fn entry_url(&self) -> String {
         format!(
             "http://127.0.0.1:{}/{}{}",
             self.port(),
-            self.token,
+            self.token(),
             self.entry_path
         )
     }
 }
 
+// Windows shutdown need not interrupt an already-blocked recv. Keep both socket
+// operations nonblocking and park only when the peer isn't ready.
+fn transfer(deadline: Instant, mut op: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match op() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::park_timeout(left.min(Duration::from_millis(2)));
+            }
+            result => return result,
+        }
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+struct TimedWriter<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+    sent: u64,
+}
+
+impl Write for TimedWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = transfer(self.deadline, || self.stream.write(bytes))?;
+        self.sent += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 impl Site {
-    fn serve(&self, mut stream: TcpStream) {
+    // A request keeps its load's counter even if the next load starts during a write.
+    fn epoch(&self) -> Arc<AtomicU64> {
+        self.used.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn serve(
+        &self,
+        mut stream: &TcpStream,
+        deadline: Instant,
+        epoch: Arc<AtomicU64>,
+    ) -> io::Result<()> {
+        stream.set_nonblocking(true)?;
         let mut head = Vec::new();
         let mut chunk = [0u8; 2048];
         while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-            match stream.read(&mut chunk) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => head.extend_from_slice(&chunk[..n]),
+            let n = transfer(deadline, || stream.read(&mut chunk))?;
+            if n == 0 || head.len() + n > MAX_HEAD_BYTES {
+                return Ok(());
             }
-            if head.len() > MAX_HEAD_BYTES {
-                return;
-            }
+            head.extend_from_slice(&chunk[..n]);
         }
         let head = String::from_utf8_lossy(&head);
         let is_head = head.starts_with("HEAD ");
-        let response = self.respond(&head);
+        let response = self.respond(&head, epoch);
         let mut out = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
              X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
-             Connection: close\r\n",
+             Cache-Control: no-store\r\nConnection: close\r\n",
             response.status,
             reason(response.status),
             response.content_type,
-            response.body.len()
+            response.len
         )
         .into_bytes();
         if self.offline {
             out.extend_from_slice(format!("Content-Security-Policy: {OFFLINE_CSP}\r\n").as_bytes());
         }
         out.extend_from_slice(b"\r\n");
-        if !is_head {
-            out.extend_from_slice(&response.body);
-        }
-        let _ = stream.write_all(&out);
+        response.send(
+            TimedWriter {
+                stream,
+                deadline,
+                sent: 0,
+            },
+            &out,
+            is_head,
+        )
     }
 
-    fn respond(&self, head: &str) -> Response {
+    fn respond(&self, head: &str, epoch: Arc<AtomicU64>) -> Response {
         let mut lines = head.split("\r\n");
         let mut request = lines.next().unwrap_or_default().split(' ');
         let (method, target) = (
@@ -336,15 +426,13 @@ impl Site {
         let Ok(resolved) = self.scope.resolve(&joined, true) else {
             return Response::error(403);
         };
-        if resolved == self.entry {
-            return match read_regular_bounded(&resolved, self.entry_max_bytes, true) {
-                Ok(body) => ok("text/html", body),
-                Err(e) if e.kind() == io::ErrorKind::InvalidInput => Response::error(413),
-                Err(_) => Response::error(404),
-            };
-        }
         // The canonical (long) name decides, so 8.3 aliases and trailing dots cannot slip by.
-        let Some(content_type) = asset_type(&resolved) else {
+        let entry = resolved == self.entry;
+        let (content_type, cap) = if entry {
+            ("text/html", self.entry_max_bytes)
+        } else if let Some(mime) = asset_type(&resolved) {
+            (mime, self.budget.asset)
+        } else {
             return Response::error(403);
         };
         let file = match open_regular_file(&resolved, true) {
@@ -352,27 +440,55 @@ impl Site {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Response::error(404),
             Err(_) => return Response::error(403),
         };
-        let Ok(body) = read_bounded(file, self.budget.asset) else {
-            return Response::error(413);
+        let Ok(meta) = file.metadata() else {
+            return Response::error(404);
         };
-        let len = body.len() as u64;
-        if self
-            .used
-            .fetch_add(len, Ordering::SeqCst)
-            .saturating_add(len)
-            > self.budget.total
-        {
+        let len = meta.len();
+        if len > cap {
             return Response::error(413);
         }
-        ok(content_type, body)
+        let charge = (!entry && method == "GET").then_some(epoch);
+        if let Some(used) = &charge {
+            let mut current = used.load(Ordering::Relaxed);
+            loop {
+                if len > self.budget.total - current {
+                    return Response::error(413);
+                }
+                match used.compare_exchange(
+                    current,
+                    current + len,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
+        }
+        Response {
+            status: 200,
+            content_type,
+            body: Box::new(file),
+            len,
+            charge,
+        }
     }
 }
 
-fn ok(content_type: &'static str, body: Vec<u8>) -> Response {
-    Response {
-        status: 200,
-        content_type,
-        body,
+impl Response {
+    fn send(self, mut writer: TimedWriter<'_>, header: &[u8], head: bool) -> io::Result<()> {
+        let result = writer.write_all(header).and_then(|()| {
+            if !head {
+                io::copy(&mut self.body.take(self.len), &mut writer)?;
+            }
+            Ok(())
+        });
+        if let Some(used) = self.charge {
+            // Count successful socket writes, including partial chunks, even on error.
+            let sent = writer.sent.saturating_sub(header.len() as u64);
+            used.fetch_sub(self.len - sent, Ordering::Relaxed);
+        }
+        result
     }
 }
 
@@ -496,7 +612,7 @@ mod tests {
             entry_max_bytes: 1024,
             offline,
             budget,
-            used: AtomicU64::new(0),
+            used: Mutex::default(),
             host: "127.0.0.1:4000".into(),
             origin: "http://127.0.0.1:4000".into(),
             token: "0123456789abcdef0123456789abcdef".into(),
@@ -509,7 +625,7 @@ mod tests {
             "GET /{}/{path} HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n\r\n",
             site.token
         );
-        site.respond(&head).status
+        site.respond(&head, site.epoch()).status
     }
 
     #[test]
@@ -590,7 +706,7 @@ mod tests {
     fn host_origin_token_and_method() {
         let f = fixture("index.html", false, DEFAULT_BUDGET);
         let t = f.site.token.clone();
-        let send = |head: String| f.site.respond(&head).status;
+        let send = |head: String| f.site.respond(&head, f.site.epoch()).status;
         assert_eq!(
             send(format!(
                 "GET /{t}/style.css?v=1 HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n\r\n"
@@ -642,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn asset_and_session_budgets() {
+    fn asset_and_load_budgets() {
         let f = fixture(
             "index.html",
             false,
@@ -659,9 +775,202 @@ mod tests {
         assert_eq!(get(&f.site, "app.js"), 200);
         assert_eq!(get(&f.site, "sub/deep.css"), 200, "3 + 3 + 1 + 3 = 10");
         assert_eq!(get(&f.site, "pic.png"), 413, "13 > 12");
+        assert_eq!(
+            get(&f.site, "app.js"),
+            200,
+            "a denied reservation costs nothing"
+        );
+        assert_eq!(get(&f.site, "app.js"), 200);
         let entry = f.site.raw_root.join("index.html");
         std::fs::write(&entry, vec![b'x'; 2048]).unwrap();
         assert_eq!(get(&f.site, "index.html"), 413);
+    }
+
+    #[test]
+    fn concurrent_reservations_and_late_short_body_refund() {
+        let f = fixture("index.html", false, DEFAULT_BUDGET);
+        let site = &f.site;
+        let server = LocalServer::start_with(
+            &site.entry,
+            &site.raw_root,
+            1024,
+            false,
+            Budget {
+                asset: 10,
+                total: 10,
+            },
+        )
+        .unwrap();
+        let site = &server.site;
+        let request = |method: &str, file: &str| {
+            let head = format!(
+                "{method} /{}/{file} HTTP/1.1\r\nHost: {}\r\n\r\n",
+                site.token, site.host
+            );
+            site.respond(&head, site.epoch())
+        };
+        let old = site.epoch();
+        let response = request("GET", "big.js");
+        assert_eq!(old.load(Ordering::Relaxed), 10);
+        assert_eq!(request("HEAD", "big.js").len, 10);
+        assert_eq!(request("HEAD", "index.html").len, 12);
+        assert_eq!(request("HEAD", "style.css").status, 413);
+        assert_eq!(request("HEAD", "secret.txt").status, 403);
+        server.begin_load();
+        let accepted = thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| request("GET", "pic.png").status))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|&s| s == 200)
+                .count()
+        });
+        assert_eq!(accepted, 3);
+        std::fs::write(site.raw_root.join("big.js"), "abc").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let writer = |deadline| TimedWriter {
+            stream: &socket,
+            deadline,
+            sent: 0,
+        };
+        response
+            .send(writer(Instant::now() + REQUEST_TIMEOUT), b"header", false)
+            .unwrap();
+        let mut data = [0; 9];
+        client.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"headerabc");
+        assert_eq!(old.load(Ordering::Relaxed), 3);
+        assert_eq!(site.epoch().load(Ordering::Relaxed), 9);
+        let error = request("GET", "app.js")
+            .send(writer(Instant::now()), b"header", false)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(site.epoch().load(Ordering::Relaxed), 9);
+    }
+
+    #[test]
+    fn stalled_body_refunds_only_unsent_bytes() {
+        let f = fixture("index.html", false, DEFAULT_BUDGET);
+        std::fs::File::create(f.site.raw_root.join("big.js"))
+            .unwrap()
+            .set_len(MAX_SUBRESOURCE_BYTES)
+            .unwrap();
+        let epoch = f.site.epoch();
+        let head = format!(
+            "GET /{}/big.js HTTP/1.1\r\nHost: {}\r\n\r\n",
+            f.site.token, f.site.host
+        );
+        let response = f.site.respond(&head, epoch.clone());
+        assert_eq!(epoch.load(Ordering::Relaxed), MAX_SUBRESOURCE_BYTES);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let writer = TimedWriter {
+            stream: &socket,
+            deadline,
+            sent: 0,
+        };
+        let error = response.send(writer, b"header", false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(socket);
+        let sent = io::copy(&mut client, &mut io::sink()).unwrap() - 6;
+        assert!((1..MAX_SUBRESOURCE_BYTES).contains(&sent));
+        assert_eq!(epoch.load(Ordering::Relaxed), sent);
+    }
+
+    #[test]
+    fn parallel_assets_and_full_size_entry() {
+        let f = fixture("index.html", false, DEFAULT_BUDGET);
+        let len = 128 << 20;
+        std::fs::File::create(&f.site.entry)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        let server = LocalServer::start(&f.site.entry, &f.site.raw_root, len, false).unwrap();
+        let fetch = |path: &str| {
+            let mut s = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+            write!(
+                s,
+                "GET /{}/{path} HTTP/1.1\r\nHost: {}\r\n\r\n",
+                server.token(),
+                server.site.host
+            )
+            .unwrap();
+            std::io::BufReader::new(s)
+        };
+        let barrier = std::sync::Barrier::new(2 * MAX_WORKERS);
+        thread::scope(|scope| {
+            for _ in 0..2 * MAX_WORKERS {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let mut text = String::new();
+                    fetch("style.css").read_to_string(&mut text).unwrap();
+                    assert!(
+                        text.starts_with("HTTP/1.1 200 OK") && text.ends_with("body{color:red}")
+                    );
+                });
+            }
+            scope.spawn(|| {
+                use std::io::BufRead;
+                let mut s = fetch("index.html");
+                let mut header = String::new();
+                while !header.ends_with("\r\n\r\n") {
+                    assert!(s.read_line(&mut header).unwrap() > 0);
+                }
+                assert!(header.contains(&format!("Content-Length: {len}\r\n")));
+                assert_eq!(io::copy(&mut s, &mut io::sink()).unwrap(), len);
+            });
+        });
+        assert_eq!(
+            server.site.epoch().load(Ordering::Relaxed),
+            2 * MAX_WORKERS as u64 * 15
+        );
+    }
+
+    #[test]
+    fn drip_does_not_extend_deadline_and_shutdown_wakes_full_slots() {
+        let f = fixture("index.html", false, DEFAULT_BUDGET);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let drip = thread::spawn(move || {
+            for _ in 0..50 {
+                if client.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let start = Instant::now();
+        assert!(
+            f.site
+                .serve(&socket, start + Duration::from_millis(200), f.site.epoch())
+                .is_err()
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        drop(socket);
+        drip.join().unwrap();
+        let server = LocalServer::start(&f.site.entry, &f.site.raw_root, 1024, false).unwrap();
+        let epoch = server.site.epoch();
+        let clients: Vec<_> = (0..MAX_WORKERS + 1)
+            .map(|_| TcpStream::connect(("127.0.0.1", server.port())).unwrap())
+            .collect();
+        let start = Instant::now();
+        while Arc::strong_count(&epoch) < MAX_WORKERS + 2 {
+            assert!(start.elapsed() < REQUEST_TIMEOUT);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(Arc::strong_count(&epoch), MAX_WORKERS + 2);
+        drop(server);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(Arc::strong_count(&epoch), 1);
+        drop(clients);
     }
 
     #[test]

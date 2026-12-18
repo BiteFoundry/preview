@@ -10,7 +10,6 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 fn cvt(ret: libc::c_int) -> io::Result<libc::c_int> {
     if ret == -1 {
@@ -48,16 +47,18 @@ fn above_four(fd: OwnedFd) -> io::Result<OwnedFd> {
 pub(crate) struct Killer(Arc<Mutex<Option<libc::pid_t>>>);
 
 impl Killer {
-    pub(crate) fn kill(&self) {
-        self.signal(libc::SIGKILL);
-    }
-
-    fn signal(&self, signal: libc::c_int) {
-        let group = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn kill(&self) -> io::Result<()> {
+        let mut group = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pgid) = *group {
             // SAFETY: `pgid` is our unreaped child's own group (setpgid(0, 0) in the child).
-            unsafe { libc::kill(-pgid, signal) };
+            if let Err(e) = cvt(unsafe { libc::killpg(pgid, libc::SIGKILL) })
+                && e.raw_os_error() != Some(libc::ESRCH)
+            {
+                return Err(e);
+            }
+            *group = None;
         }
+        Ok(())
     }
 }
 
@@ -71,29 +72,10 @@ impl Child {
         self.group.clone()
     }
 
-    /// Waits up to `timeout`; true once the browser process has exited (and is reaped).
-    pub(crate) fn wait_timeout(&mut self, timeout: Duration) -> bool {
-        let end = Instant::now() + timeout;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => {
-                    *self.group.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    return true;
-                }
-                Ok(None) if Instant::now() >= end => return false,
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        }
-    }
-
-    /// SIGTERM to the group, a short wait, SIGKILL if the browser is still alive, then reap.
-    pub(crate) fn kill_and_wait(&mut self) {
-        self.group.signal(libc::SIGTERM);
-        if !self.wait_timeout(Duration::from_secs(2)) {
-            self.group.signal(libc::SIGKILL);
-            let _ = self.child.wait();
-            *self.group.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        }
+    /// Keep the PID reserved through the group kill, even when the leader already exited.
+    pub(crate) fn kill_and_wait(&mut self) -> io::Result<()> {
+        self.group.kill()?;
+        self.child.wait().map(|_| ())
     }
 }
 
@@ -131,4 +113,48 @@ pub(crate) fn spawn(program: &Path, args: &[OsString]) -> io::Result<(Child, Fil
         group: Killer(Arc::new(Mutex::new(Some(pgid)))),
     };
     Ok((child, File::from(to_browser), File::from(from_browser)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn group_is_killed_even_if_leader_exits_first() {
+        let (mut child, _, mut output) = spawn(
+            Path::new("/bin/sh"),
+            &["-c".into(), "sleep 30 & echo ready >&4; exit 0".into()],
+        )
+        .unwrap();
+        let mut ready = [0; 6];
+        output.read_exact(&mut ready).unwrap();
+        let killer = child.killer();
+        let pid = child.child.id() as libc::pid_t;
+        // Wait for the shell to exit without reaping it. Its child still owns fd 4.
+        let mut status = std::mem::MaybeUninit::uninit();
+        // SAFETY: pid names the owned child and status points to writable storage.
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as _,
+                    status.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
+            0
+        );
+        child.kill_and_wait().unwrap();
+        assert!(killer.0.lock().unwrap().is_none());
+        killer.kill().unwrap();
+        let mut poll = libc::pollfd {
+            fd: output.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll refers to a live pipe and is the only element.
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 2000) }, 1);
+        assert_eq!(output.read(&mut ready).unwrap(), 0);
+    }
 }
