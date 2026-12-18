@@ -259,7 +259,7 @@ run([
 
 /// Egress attempts to a probe port: fetch, WebSocket, image, beacon, preconnect, a blob worker
 /// doing fetch + WebSocket, and a public https fetch. Paints box 0 green when all settled.
-fn net_page(port: u16) -> String {
+fn net_page(port: u16, worker_port: u16) -> String {
     r#"<!doctype html><html><head><link rel="preconnect" href="http://127.0.0.1:PROBE"></head><body style="margin:0;background:#fff"><script>
 BOXES
 const P = "127.0.0.1:PROBE";
@@ -270,16 +270,70 @@ attempt(() => fetch("https://example.com/", {mode: "no-cors"}));
 attempt(() => new Promise(res => { const ws = new WebSocket("ws://" + P + "/ws"); ws.onerror = ws.onclose = res; }));
 attempt(() => new Promise(res => { const i = new Image(); i.onload = i.onerror = res; i.src = "http://" + P + "/img.png"; }));
 attempt(() => new Promise(res => {
-  const code = 'fetch("http://' + P + '/worker", {mode: "no-cors"}).catch(() => {}); try { new WebSocket("ws://' + P + '/worker-ws"); } catch (e) {} setTimeout(() => postMessage(1), 1000);';
+  const code = 'fetch("http://127.0.0.1:WORKER/worker", {mode: "no-cors"}).catch(() => {}); try { new WebSocket("ws://' + P + '/worker-ws"); } catch (e) {} setTimeout(() => postMessage(1), 1000);';
   const w = new Worker(URL.createObjectURL(new Blob([code], {type: "text/javascript"})));
-  w.onmessage = w.onerror = res;
+  w.onmessage = () => { workerDone(true); res(); };
+  w.onerror = () => { workerDone(false); res(); };
 }));
 try { navigator.sendBeacon("http://" + P + "/beacon", "x"); } catch (e) {}
 const done = box(0);
+const workerDone = box(1);
 Promise.all(tries).then(() => setTimeout(() => done(true), 300));
 </script></body></html>"#
         .replace("BOXES", BOXES_JS)
         .replace("PROBE", &port.to_string())
+        .replace("WORKER", &worker_port.to_string())
+}
+
+fn check_entry_reload(doc: &Path) {
+    let policy = NetworkPolicy::PublicAndLocal;
+    let path = doc.join("reload.html");
+    std::fs::write(
+        &path,
+        "<body style='background:rgb(0,160,0)' onclick=\"location.href='tall.html'\">",
+    )
+    .unwrap();
+    let cancel = CancelHandle::new();
+    let mut s =
+        CdpSession::open_file_cancellable(&path, doc, 1024, VIEW, policy, Some(&cancel)).unwrap();
+    wait_frame(&s, "entry", |f| near(px(f, 90, 90), GREEN));
+    click(&s, 90.0, 90.0);
+    wait_frame(&s, "follow link", |f| near(px(f, 90, 90), SLIDE1));
+    std::fs::write(&path, "<body style='background:rgb(0,0,200)'><script>const t = performance.now(); while(performance.now() - t < 250) {}</script>").unwrap();
+    let start = Instant::now();
+    s.reload_entry().unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(240));
+    wait_frame(&s, "updated entry", |f| near(px(f, 90, 90), SLIDE2));
+    std::fs::remove_file(&path).unwrap();
+    let error = s.reload_entry().unwrap_err();
+    assert!(error.to_string().contains("404"), "{error}");
+    std::fs::write(&path, "<script>while(true){}</script>").unwrap();
+    let timer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        cancel.cancel();
+    });
+    let start = Instant::now();
+    assert!(s.reload_entry().is_err());
+    timer.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(8));
+    s.shutdown().unwrap();
+
+    let html =
+        "<body style='background:rgb(0,160,0)' onclick=\"this.style.background='rgb(200,0,0)'\">";
+    let mut s = CdpSession::open_html_cancellable(html, VIEW, policy, None).unwrap();
+    wait_frame(&s, "original inline", |f| near(px(f, 90, 90), GREEN));
+    click(&s, 90.0, 90.0);
+    wait_frame(&s, "changed inline", |f| near(px(f, 90, 90), SLIDE1));
+    s.reload_entry().unwrap();
+    wait_frame(&s, "restored inline", |f| near(px(f, 90, 90), GREEN));
+    s.shutdown().unwrap();
+    assert!(s.last_error().is_some());
+    assert!(s.take_latest_frame().is_none());
+    assert!(s.resize(300, 200).is_err());
+    assert!(s.reload_entry().is_err());
+    eprintln!(
+        "entry reload: link, delayed load, 404, cancellation, inline restore and shutdown passed"
+    );
 }
 
 fn run_browser(browser: &Path, doc: &Path, root: &Path) {
@@ -350,7 +404,7 @@ fn run_browser(browser: &Path, doc: &Path, root: &Path) {
         "browser processes for {}",
         profile.display()
     );
-    deck.shutdown();
+    deck.shutdown().unwrap();
     drop(deck);
     assert!(!profile.exists(), "{} still exists", profile.display());
     let alive = browser_pids(&profile);
@@ -360,6 +414,7 @@ fn run_browser(browser: &Path, doc: &Path, root: &Path) {
         alive.len()
     );
     assert!(alive.is_empty(), "still running: {alive:?}");
+    check_entry_reload(doc);
 
     // file://, <base href=file://>, ../outside.css, secret.txt, secret.env under both policies.
     for policy in [NetworkPolicy::PublicAndLocal, NetworkPolicy::Offline] {
@@ -384,7 +439,8 @@ fn run_browser(browser: &Path, doc: &Path, root: &Path) {
         (NetworkPolicy::Offline, true),
     ] {
         let (port, count) = probe();
-        let page = net_page(port);
+        let (worker_port, worker_count) = probe();
+        let page = net_page(port, worker_port);
         let s = if inline {
             CdpSession::open_html(&page, VIEW, policy).unwrap()
         } else {
@@ -392,10 +448,15 @@ fn run_browser(browser: &Path, doc: &Path, root: &Path) {
             std::fs::write(&path, &page).unwrap();
             CdpSession::open_file(&path, &net_file, max, VIEW, policy).unwrap()
         };
-        wait_frame(&s, "egress attempts settled", all_boxes_green(1));
+        wait_frame(&s, "egress attempts settled", all_boxes_green(2));
         std::thread::sleep(Duration::from_millis(500));
         let seen = count.load(Ordering::SeqCst);
-        eprintln!("egress {policy:?} inline={inline}: probe accepted {seen} connections");
+        let workers = worker_count.load(Ordering::SeqCst);
+        eprintln!(
+            "egress {policy:?} inline={inline}: probe accepted {seen} connections, worker fetch {workers}"
+        );
+        assert_eq!(s.last_error(), None);
+        assert_eq!(workers > 0, policy == NetworkPolicy::PublicAndLocal);
         match policy {
             NetworkPolicy::PublicAndLocal => {
                 assert!(seen > 0, "positive control reached the probe")
@@ -579,6 +640,18 @@ Connection: close
 #[test]
 #[ignore = "requires local Edge/Chrome"]
 fn live_cdp() {
+    if std::env::var_os("PREVIEW_CDP_STDIO_TEST").is_some() {
+        let mut s = CdpSession::open_html(
+            "<body style='background:rgb(0,160,0)'>",
+            VIEW,
+            NetworkPolicy::PublicAndLocal,
+        )
+        .unwrap();
+        wait_frame(&s, "stdio first frame", |f| near(px(f, 50, 50), GREEN));
+        s.shutdown().unwrap();
+        println!("first frame and shutdown passed");
+        return;
+    }
     let root =
         TempDir(std::env::temp_dir().join(format!("preview-cdp-live-{}", std::process::id())));
     let doc = write_fixtures(&root.0);
@@ -590,6 +663,23 @@ fn live_cdp() {
     #[cfg(not(windows))]
     let browsers = vec![find_browser().unwrap()];
     for browser in &browsers {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "live_cdp", "--ignored", "--nocapture"])
+            .env("PREVIEW_BROWSER", browser)
+            .env("PREVIEW_CDP_STDIO_TEST", "1")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && child.stderr.is_empty(),
+            "{}: {}",
+            browser.display(),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert!(String::from_utf8_lossy(&child.stdout).contains("first frame and shutdown passed"));
+        eprintln!(
+            "{}: first frame, shutdown, 0 stderr bytes",
+            browser.display()
+        );
         run_browser(browser, &doc, &root.0);
         proxy_bypass_experiment(browser, &root.0);
     }

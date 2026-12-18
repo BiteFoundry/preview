@@ -5,7 +5,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -24,8 +24,8 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, INFINITE, InitializeProcThreadAttributeList,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
@@ -58,9 +58,9 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
 pub(crate) struct Killer(Arc<OwnedHandle>);
 
 impl Killer {
-    pub(crate) fn kill(&self) {
+    pub(crate) fn kill(&self) -> io::Result<()> {
         // SAFETY: the job handle stays open for as long as this `Arc` lives.
-        unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
+        check(unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) })
     }
 }
 
@@ -82,10 +82,13 @@ impl Child {
     }
 
     /// Kills the whole Job (browser, renderers, GPU and crashpad) and waits for the browser.
-    pub(crate) fn kill_and_wait(&mut self) {
-        self.job.kill();
+    pub(crate) fn kill_and_wait(&mut self) -> io::Result<()> {
+        self.job.kill()?;
         // SAFETY: `process` is an open process handle owned by `self`.
-        unsafe { WaitForSingleObject(self.process.as_raw_handle(), INFINITE) };
+        check(
+            (unsafe { WaitForSingleObject(self.process.as_raw_handle(), INFINITE) }
+                == WAIT_OBJECT_0) as i32,
+        )
     }
 }
 
@@ -137,7 +140,15 @@ pub(crate) fn spawn(program: &Path, args: &[OsString]) -> io::Result<(Child, Fil
         )
     })?;
 
-    let handles: [HANDLE; 2] = [child_in.as_raw_handle(), child_out.as_raw_handle()];
+    // Without valid stdio Chromium can reconnect to the parent's console.
+    let nul_read = OpenOptions::new().read(true).open("NUL")?;
+    let nul_write = OpenOptions::new().write(true).open("NUL")?;
+    let handles = [
+        child_in.as_raw_handle(),
+        child_out.as_raw_handle(),
+        nul_read.as_raw_handle(),
+        nul_write.as_raw_handle(),
+    ];
     let mut line = Vec::new();
     argument(program.as_os_str(), &mut line);
     let io_pipes = format!(
@@ -164,12 +175,12 @@ pub(crate) fn spawn(program: &Path, args: &[OsString]) -> io::Result<(Child, Fil
 
     let launched = (|| {
         for &handle in &handles {
-            // SAFETY: `handle` is an open pipe end owned by this function.
+            // SAFETY: each pipe or NUL handle is open and owned by this function.
             check(unsafe {
                 SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
             })?;
         }
-        // SAFETY: `handles` outlives CreateProcessW below; the list holds exactly these two.
+        // SAFETY: the four distinct handles stay open through CreateProcessW.
         check(unsafe {
             UpdateProcThreadAttribute(
                 attributes,
@@ -184,12 +195,16 @@ pub(crate) fn spawn(program: &Path, args: &[OsString]) -> io::Result<(Child, Fil
         // SAFETY: an all-zero STARTUPINFOEXW is valid once `cb` and the list are set.
         let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         startup.StartupInfo.cb = size_of_val(&startup) as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = nul_read.as_raw_handle();
+        startup.StartupInfo.hStdOutput = nul_write.as_raw_handle();
+        startup.StartupInfo.hStdError = nul_write.as_raw_handle();
         startup.lpAttributeList = attributes;
         // SAFETY: an all-zero PROCESS_INFORMATION is a valid out-parameter.
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let program = wide(program.as_os_str());
         // SAFETY: every pointer refers to a live, NUL-terminated buffer or initialized struct;
-        // `line` is mutable as CreateProcessW requires. Only the two listed handles inherit.
+        // `line` is mutable as CreateProcessW requires. Only the listed handles inherit.
         check(unsafe {
             CreateProcessW(
                 program.as_ptr(),
@@ -230,7 +245,7 @@ pub(crate) fn spawn(program: &Path, args: &[OsString]) -> io::Result<(Child, Fil
     // SAFETY: the list was initialized above and is no longer used.
     unsafe { DeleteProcThreadAttributeList(attributes) };
     // The child's copies are the only ones it needs; ours close here so EOF reaches the reader.
-    drop((child_in, child_out));
+    drop((child_in, child_out, nul_read, nul_write));
     let child = Child {
         process: launched?,
         job: Killer(Arc::new(job)),

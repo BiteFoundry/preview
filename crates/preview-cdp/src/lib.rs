@@ -22,6 +22,7 @@ use spawn_windows as spawn;
 
 pub use browser::find_browser;
 pub use session::{
-    CancelHandle, CapturedPage, CdpSession, HtmlInput, KeyEventInput, KeyKind, MouseButton,
-    MouseEventInput, MouseKind, NetworkPolicy, RenderedFrame, Viewport, capture_html_page,
+    CancelHandle, CapturedPage, CdpSession, HtmlInput, KeyEventInput, KeyKind, MAX_FRAME_HEIGHT,
+    MAX_FRAME_WIDTH, MouseButton, MouseEventInput, MouseKind, NetworkPolicy, RenderedFrame,
+    Viewport, capture_html_page,
 };
