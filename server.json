@@ -1,0 +1,27 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.BiteFoundry/preview",
+  "title": "preview Terminal File Previewer (TUI, CLI & MCP)",
+  "description": "Read-only terminal previewer & MCP server for PDF, HTML, Markdown, Office, SVG, images and code.",
+  "version": "0.3.0",
+  "repository": {
+    "url": "https://github.com/BiteFoundry/preview",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@bitefoundry/preview",
+      "version": "0.3.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}
