@@ -1,5 +1,6 @@
 {
   "name": "@bitefoundry/preview",
+  "mcpName": "io.github.BiteFoundry/preview",
   "version": "0.3.0",
   "description": "Terminal previewer for PDF, HTML, Markdown, SVG, images, code and data, with a read-only MCP server",
   "repository": {

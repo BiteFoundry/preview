@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Sync the workspace version from Cargo.toml to all npm/*/package.json manifests
-// (including optionalDependencies of the root package), and check that LICENSE carries
-// THIRD_PARTY_NOTICES.md verbatim (LICENSE is what ships in archives and npm packages).
+// (including optionalDependencies of the root package) and server.json, and check that LICENSE
+// carries THIRD_PARTY_NOTICES.md verbatim (LICENSE is what ships in archives and npm packages).
 //
 // Usage:
 //   node scripts/sync-version.mjs           # update files in place
@@ -40,12 +40,15 @@ function checkNotices() {
 
 function collectManifests() {
   const npmDir = path.join(ROOT, 'npm');
-  return fs
+  const files = fs
     .readdirSync(npmDir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => path.join(npmDir, entry.name, 'package.json'))
     .filter((file) => fs.existsSync(file))
     .sort();
+  const serverJson = path.join(ROOT, 'server.json');
+  if (fs.existsSync(serverJson)) files.push(serverJson);
+  return files;
 }
 
 function main() {
@@ -70,6 +73,9 @@ function main() {
         throw new Error(`${relative} lists optionalDependency "${dep}" but no npm/*/package.json has that name`);
       }
       data.optionalDependencies[dep] = version;
+    }
+    for (const pkg of data.packages ?? []) {
+      if (pkg.registryType === 'npm') pkg.version = version;
     }
     const previous = data.version;
     data.version = version;

@@ -1,12 +1,15 @@
 # preview
 
 Preview PDF, HTML, Markdown, Office (`.docx`/`.xlsx`/`.pptx`), SVG, images, code and data in the
-terminal: tabs, hot reload, stdin pipes, and a read-only MCP server for AI agents.
+terminal: tabs, hot reload, stdin pipes, and a read-only MCP server for AI agents (no TCP debugging port for CDP).
+
+![preview live CDP HTML slide deck in Windows Terminal](https://bitefoundry.dev/assets/demos/preview-cdp-dark.webp)
 
 ## Install
 
 ```sh
 npm install -g @bitefoundry/preview
+# or Homebrew: brew install bitefoundry/tap/preview
 # or from source
 cargo install --git https://github.com/BiteFoundry/preview preview-cli --locked
 ```
