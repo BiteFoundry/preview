@@ -127,5 +127,7 @@ When a page is truncated, use the returned `next_offset` or `next_outline_offset
 
 ## License
 
-MIT, with third-party notices (bundled PDF font/CMap data, MPL-2.0 source links, and
-`graiz/KittyBrowser` v0.4.0 MIT notice) in [LICENSE](https://github.com/BiteFoundry/preview/blob/main/LICENSE).
+[MIT](https://github.com/BiteFoundry/preview/blob/main/LICENSE). Release archives and npm packages ship
+[THIRD_PARTY_NOTICES.md](https://github.com/BiteFoundry/preview/blob/main/THIRD_PARTY_NOTICES.md)
+alongside `LICENSE`. It covers bundled PDF font/CMap data, MPL-2.0 source links, and the
+`graiz/KittyBrowser` v0.4.0 MIT notice.

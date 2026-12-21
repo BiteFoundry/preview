@@ -18,6 +18,7 @@
     "glibc"
   ],
   "files": [
-    "bin/"
+    "bin/",
+    "THIRD_PARTY_NOTICES.md"
   ]
 }
