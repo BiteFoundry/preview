@@ -3,6 +3,8 @@
 Preview PDF, HTML, Markdown, Office (`.docx`/`.xlsx`/`.pptx`), SVG, images, code and data in the
 terminal: tabs, hot reload, stdin pipes, and a read-only MCP server for AI agents (no TCP debugging port for CDP).
 
+[![BiteFoundry/preview MCP server](https://glama.ai/mcp/servers/BiteFoundry/preview/badges/score.svg)](https://glama.ai/mcp/servers/BiteFoundry/preview)
+
 ![preview live CDP HTML slide deck in Windows Terminal](https://bitefoundry.dev/assets/demos/preview-cdp-dark.webp)
 
 ## Install
