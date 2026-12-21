@@ -72,7 +72,8 @@ cargo test -p preview-cdp --test live_cdp -- --ignored --nocapture
   Do not bundle CJK fonts; PDFs fall back to installed ones.
 - **Shared crates**: check `BiteFoundry/bitefoundry-kit` before writing a runtime, TUI, media or MCP
   helper.
-- **Licenses**: `LICENSE` must contain `THIRD_PARTY_NOTICES.md` verbatim (`sync-version --check`).
+- **Licenses**: Keep `LICENSE` as the MIT text. Ship `THIRD_PARTY_NOTICES.md` alongside it in
+  release archives and npm packages. `sync-version --check` verifies the notices and npm file lists.
 - **Workflows**: pin GitHub Actions to 40-character SHAs with version comments and minimal
   `permissions`.
 - **Commits**: Conventional Commits. No remote, push, publish or tag without owner approval.

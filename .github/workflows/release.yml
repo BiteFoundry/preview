@@ -18,7 +18,7 @@ jobs:
       contents: write # create GitHub Release and upload release assets
       id-token: write # npm Trusted Publishing and GitHub build provenance OIDC
       attestations: write # publish GitHub artifact provenance attestations
-    uses: BiteFoundry/.github/.github/workflows/reusable-rust-release.yml@c7301e4ef25c59f1fcb85a585321a4db51f67552 # v1.2.2
+    uses: BiteFoundry/.github/.github/workflows/reusable-rust-release.yml@c10dbd1503d4dc9961c52408789ee04d0dc128ae # v1.2.3
     with:
       binary: preview
       cargo-package: preview-cli

@@ -15,6 +15,7 @@
     "x64"
   ],
   "files": [
-    "bin/"
+    "bin/",
+    "THIRD_PARTY_NOTICES.md"
   ]
 }

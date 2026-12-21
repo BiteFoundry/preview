@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Sync the workspace version from Cargo.toml to all npm/*/package.json manifests
-// (including optionalDependencies of the root package) and server.json, and check that LICENSE
-// carries THIRD_PARTY_NOTICES.md verbatim (LICENSE is what ships in archives and npm packages).
+// (including optionalDependencies of the root package) and server.json. Check that
+// THIRD_PARTY_NOTICES.md is nonempty and listed in every npm package's files.
 //
 // Usage:
 //   node scripts/sync-version.mjs           # update files in place
@@ -31,10 +31,16 @@ function readCargoVersion() {
   return version[1];
 }
 
-function checkNotices() {
-  const notices = readText('THIRD_PARTY_NOTICES.md').trim();
-  if (!readText('LICENSE').includes(notices)) {
-    throw new Error('LICENSE does not contain THIRD_PARTY_NOTICES.md verbatim; append it after the MIT text');
+function checkNotices(manifests) {
+  const notices = 'THIRD_PARTY_NOTICES.md';
+  if (!readText(notices).trim()) {
+    throw new Error(`${notices} is empty`);
+  }
+  for (const { file, data } of manifests) {
+    if (path.basename(file) !== 'package.json') continue;
+    if (!Array.isArray(data.files) || !data.files.includes(notices)) {
+      throw new Error(`${path.relative(ROOT, file)} must list ${notices} in files`);
+    }
   }
 }
 
@@ -56,13 +62,12 @@ function main() {
   if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
     throw new Error(`Cargo.toml version "${version}" is not a valid semver version`);
   }
-  checkNotices();
-
   const files = collectManifests();
   if (files.length === 0) {
     throw new Error('no npm/*/package.json manifests found');
   }
   const manifests = files.map((file) => ({ file, data: JSON.parse(fs.readFileSync(file, 'utf8')) }));
+  checkNotices(manifests);
   const names = new Set(manifests.map(({ data }) => data.name));
 
   let changed = 0;
@@ -95,7 +100,7 @@ function main() {
     console.error(`[sync-version] ${changed} file(s) need updating; run node scripts/sync-version.mjs`);
     process.exitCode = 1;
   } else {
-    console.log(`[sync-version] all ${files.length} package versions are ${version}; LICENSE carries the notices`);
+    console.log(`[sync-version] all ${files.length} manifests are at ${version}. All npm packages list THIRD_PARTY_NOTICES.md`);
   }
 }
 
