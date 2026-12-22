@@ -582,6 +582,28 @@ mod tests {
             ]
             .map(String::from),
         );
+        pdf_bytes(&objects)
+    }
+
+    fn four_page_pdf() -> Vec<u8> {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R 10 0 R] /Count 4 >>".to_owned(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        ];
+        for text in ["Alpha", "Beta", "Gamma", "Delta"] {
+            let content = format!("BT /F1 18 Tf 20 50 Td ({text}) Tj ET");
+            let stream = objects.len() + 2;
+            objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 3 0 R >> >> /Contents {stream} 0 R >>"));
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ));
+        }
+        pdf_bytes(&objects)
+    }
+
+    fn pdf_bytes(objects: &[String]) -> Vec<u8> {
         let mut out = String::from("%PDF-1.4\n");
         let mut offsets = Vec::new();
         for (i, object) in objects.iter().enumerate() {
@@ -752,6 +774,38 @@ mod tests {
         assert!(view.wrap);
         assert_eq!(view.lines, [r#"{"key":2}"#]);
         assert_eq!(view.search.hits, [0]);
+    }
+
+    #[test]
+    fn text_ui_pdf_page_keys_follow_search_and_keep_wrapping() {
+        let mut app =
+            App::new(&Cli::try_parse_from(["preview", "--text-ui"]).unwrap().tui).unwrap();
+        let path = temp("four.pdf", &four_page_pdf());
+        app.open_path(&path, None);
+        screen(&mut app);
+        type_text(&mut app, "/Gamma");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        type_text(&mut app, "w");
+        let view = app.tabs[0].body.text_view().unwrap();
+        view.reflow(4);
+        let hit = view.position().0;
+        assert_eq!(view.lines[hit], "Gamma");
+        for (key, page) in [(']', 3), ('[', 2)] {
+            press(&mut app, KeyCode::Char(key), KeyModifiers::NONE);
+            let Body::Visual(v) = &app.tabs[0].body else {
+                panic!("PDF tab")
+            };
+            let (view, starts) = v.text.as_ref().unwrap();
+            assert_eq!(v.state.index, page);
+            assert_eq!(view.position().0, starts[page]);
+            assert!(view.wrap);
+            assert_eq!(view.search.query, "Gamma");
+            assert_eq!(view.search.hits, [hit]);
+        }
+        // Exercise OpenExternal without launching a desktop application.
+        app.tabs[0].path = Some(path.with_file_name("missing.pdf"));
+        type_text(&mut app, "o");
+        assert!(app.status.starts_with("cannot open:"), "{}", app.status);
     }
 
     #[test]

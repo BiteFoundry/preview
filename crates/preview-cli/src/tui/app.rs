@@ -1937,7 +1937,21 @@ impl Visual {
                 self.toc = Some(0);
             }
             _ => match &mut self.text {
-                Some((view, _)) => view.key(key, height),
+                Some((view, starts)) => match key.code {
+                    KeyCode::Char('[' | ']') => {
+                        let line = view.position().0;
+                        let page = starts
+                            .partition_point(|&start| start <= line)
+                            .saturating_sub(1);
+                        self.go(if key.code == KeyCode::Char('[') {
+                            page.saturating_sub(1)
+                        } else {
+                            page + 1
+                        });
+                    }
+                    KeyCode::Char('o') => return false,
+                    _ => view.key(key, height),
+                },
                 None => return false,
             },
         }
