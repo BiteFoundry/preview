@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/preview-linux-arm64",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Prebuilt preview binary for Linux arm64 (glibc)",
   "repository": {
     "type": "git",

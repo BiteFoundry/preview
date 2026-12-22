@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/preview-darwin-x64",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Prebuilt preview binary for macOS x64",
   "repository": {
     "type": "git",
