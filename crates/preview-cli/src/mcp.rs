@@ -27,10 +27,9 @@ const MAX_OUTPUT_CHARS: usize = 6_000_000;
 const MAX_PNG_BYTES: usize = 4 << 20;
 
 #[cfg(feature = "cdp")]
-const RENDER_PAGE_ABOUT: &str = "A PDF page, SVG, image or HTML page (rendered offline at 1024x768 CSS px) as base64 PNG (at most 4 MiB; lower dpi if larger).";
+const RENDER_PAGE_ABOUT: &str = "Render a PDF page, SVG, image, or offline HTML page (1024x768 CSS px; requires a local supported browser) as a native PNG image block (raw PNG capped at 4 MiB; lower dpi for scalable formats if exceeded) plus mime_type, width, and height metadata. Pass password for encrypted PDFs. Use read_text for text extraction or inspect_file for page count and lock state.";
 #[cfg(not(feature = "cdp"))]
-const RENDER_PAGE_ABOUT: &str =
-    "A PDF page, SVG or image as base64 PNG (at most 4 MiB; lower dpi if larger).";
+const RENDER_PAGE_ABOUT: &str = "Render a PDF page, SVG, or image as a native PNG image block (raw PNG capped at 4 MiB; lower dpi for scalable formats if exceeded) plus mime_type, width, and height metadata. Pass password for encrypted PDFs. Use read_text for text extraction or inspect_file for page count and lock state.";
 #[cfg(feature = "cdp")]
 const RENDER_PAGE_PAGE: &str = "1-based PDF page or 1024x768 CSS-pixel HTML page (default 1)";
 #[cfg(not(feature = "cdp"))]
@@ -511,14 +510,14 @@ fn tools() -> Vec<McpToolDef> {
             "additionalProperties": false,
         })
     };
-    vec![
+    let mut tools = vec![
         McpToolDef::read_only(
             "inspect_file",
-            "Kind, size, page count, lock state, PDF title/author/subject and a page of the outline.",
+            "Inspect file metadata and document outline (kind, size, page count, lock state, PDF title/author/subject, and an optional paginated outline slice) without returning body text. Always returns truncated and includes next_outline_offset when more outline items remain; locked PDFs report locked/password_required and accept password. Use read_text for text content, search_file to locate matching lines, render_page for page images, or list_dir for directories.",
             schema(
                 json!({
                     "path": path,
-                    "outline_offset": { "type": "integer", "minimum": 0 },
+                    "outline_offset": { "type": "integer", "minimum": 0, "description": "0-based outline item index for pagination (default 0); pass next_outline_offset from a truncated response." },
                     "max_outline": count("Outline items per call (default 200)"),
                     "password": password,
                 }),
@@ -527,12 +526,12 @@ fn tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::read_only(
             "read_text",
-            "Terminal-safe text of a document; continue from next_offset (characters) when truncated.",
+            "Extract terminal-safe text from a document, returning text, truncated, and next_offset (character index, present only when truncated) to continue reading with the same pages filter. Use pages for 1-based PDF ranges and password for encrypted PDFs. Use search_file to locate specific lines, inspect_file for metadata, or render_page for visual layouts.",
             schema(
                 json!({
                     "path": path,
                     "pages": { "type": "string", "description": "1-based PDF page or range, e.g. 2 or 3-5" },
-                    "offset": { "type": "integer", "minimum": 0 },
+                    "offset": { "type": "integer", "minimum": 0, "description": "0-based character offset to resume from (default 0); pass next_offset from a truncated response." },
                     "max_chars": count("Characters per call (default 32000)"),
                     "password": password,
                 }),
@@ -541,12 +540,12 @@ fn tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::read_only(
             "search_file",
-            "Lines containing a query, with 1-based line numbers (and pages for PDFs).",
+            "Search a file for lines containing a literal substring (case-insensitive by default; not regex), returning 1-based line numbers (reset per page for PDFs, with page numbers) and truncated when matches exceed max_matches or the output budget. Pass password for encrypted PDFs. Use read_text for sequential full or ranged text, or inspect_file for metadata and outline.",
             schema(
                 json!({
                     "path": path,
-                    "query": { "type": "string" },
-                    "case_sensitive": { "type": "boolean" },
+                    "query": { "type": "string", "description": "Literal substring to search for (plain text, not a regular expression)." },
+                    "case_sensitive": { "type": "boolean", "description": "Match exact letter case when true; case-insensitive substring matching by default (false)." },
                     "max_matches": count("Matches to return (default 100)"),
                     "password": password,
                 }),
@@ -568,17 +567,21 @@ fn tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::read_only(
             "list_dir",
-            "Directory entries sorted by name, each with its detected kind.",
+            "List entries in a directory under the server root, sorted by name, returning entries containing name, kind, and bytes for regular files, plus truncated when capped by max_entries or the output budget. Hides dot-prefixed entries unless show_hidden is true and rejects non-directory or out-of-root paths. Combine the directory path and entry name for follow-up inspect_file, read_text, or search_file calls.",
             schema(
                 json!({
                     "path": { "type": "string", "description": "Directory, relative to the server root (default .)" },
-                    "show_hidden": { "type": "boolean" },
+                    "show_hidden": { "type": "boolean", "description": "Include dot-prefixed hidden entries when true (default false)." },
                     "max_entries": count("Entries to return (default 200)"),
                 }),
                 &[],
             ),
         ),
-    ]
+    ];
+    for tool in &mut tools {
+        tool.annotations.open_world_hint = Some(false);
+    }
+    tools
 }
 
 #[cfg(test)]
@@ -1035,6 +1038,26 @@ mod tests {
                     .get("output_path")
                     .is_none()
             );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tools_and_parameters_are_described_and_closed_world() {
+        let dir = root("described");
+        let handler = Handler::new(&dir).unwrap();
+        let tools = request(&handler, "tools/list", json!({}))["tools"].take();
+        let tools = tools.as_array().unwrap();
+        assert_eq!(tools.len(), 5);
+        let described = |value: &Value| {
+            (value["description"].as_str()).is_some_and(|about| !about.trim().is_empty())
+        };
+        for tool in tools {
+            assert!(described(tool), "{tool}");
+            assert_eq!(tool["annotations"]["openWorldHint"], json!(false), "{tool}");
+            for (name, property) in tool["inputSchema"]["properties"].as_object().unwrap() {
+                assert!(described(property), "{}.{name}", tool["name"]);
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
