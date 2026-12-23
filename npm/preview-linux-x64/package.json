@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/preview-linux-x64",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Prebuilt preview binary for Linux x64 (glibc)",
   "repository": {
     "type": "git",
