@@ -179,8 +179,8 @@ checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bitefoundry-docx"
-version = "0.20.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.20.2#a81d2a56846bf17cfa13f2152b0f1207ab926c7a"
+version = "0.20.3"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.20.3#15985b2103b90371e635a4c81b1cb0da10acc7fc"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",
@@ -191,8 +191,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-html"
-version = "0.15.5"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
+version = "0.15.6"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.6#543556c38e37bcda42ec3d7426553c2e1c084ed7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -207,8 +207,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-mcp"
-version = "0.15.5"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
+version = "0.15.6"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.6#543556c38e37bcda42ec3d7426553c2e1c084ed7"
 dependencies = [
  "serde",
  "serde_json",
@@ -218,8 +218,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-media"
-version = "0.15.5"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
+version = "0.15.6"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.6#543556c38e37bcda42ec3d7426553c2e1c084ed7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -231,8 +231,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-opc"
-version = "0.20.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.20.2#a81d2a56846bf17cfa13f2152b0f1207ab926c7a"
+version = "0.20.3"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.20.3#15985b2103b90371e635a4c81b1cb0da10acc7fc"
 dependencies = [
  "quick-xml",
  "zip",
@@ -240,8 +240,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-pptx"
-version = "0.20.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.20.2#a81d2a56846bf17cfa13f2152b0f1207ab926c7a"
+version = "0.20.3"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.20.3#15985b2103b90371e635a4c81b1cb0da10acc7fc"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",
@@ -252,8 +252,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-runtime"
-version = "0.15.5"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
+version = "0.15.6"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.6#543556c38e37bcda42ec3d7426553c2e1c084ed7"
 dependencies = [
  "anyhow",
  "open",
@@ -266,8 +266,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-theme"
-version = "0.15.5"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
+version = "0.15.6"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.6#543556c38e37bcda42ec3d7426553c2e1c084ed7"
 dependencies = [
  "crossterm",
  "dirs",
@@ -281,8 +281,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-chrome"
-version = "0.15.5"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
+version = "0.15.6"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.6#543556c38e37bcda42ec3d7426553c2e1c084ed7"
 dependencies = [
  "bitefoundry-media",
  "bitefoundry-theme",
@@ -297,8 +297,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-mouse"
-version = "0.15.5"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
+version = "0.15.6"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.6#543556c38e37bcda42ec3d7426553c2e1c084ed7"
 dependencies = [
  "ratatui-core",
  "unicode-width",
@@ -306,8 +306,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-preview"
-version = "0.15.5"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
+version = "0.15.6"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.6#543556c38e37bcda42ec3d7426553c2e1c084ed7"
 dependencies = [
  "bitefoundry-html",
  "bitefoundry-media",
@@ -320,8 +320,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-xlsx"
-version = "0.20.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.20.2#a81d2a56846bf17cfa13f2152b0f1207ab926c7a"
+version = "0.20.3"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.20.3#15985b2103b90371e635a4c81b1cb0da10acc7fc"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",
@@ -2300,18 +2300,18 @@ dependencies = [
 
 [[package]]
 name = "rquickjs"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0a22bf72f515cc4189dd7c63d016f6de92a11eee98ddf7dd64794198f6eb34e"
+checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
 dependencies = [
  "rquickjs-core",
 ]
 
 [[package]]
 name = "rquickjs-core"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6657979a24d543e5fc66f32cef2f47ca82ce8eb55cec5f7d59a12b7b570bbf24"
+checksum = "4e1d41096cc0f517c0549e590c4aeca7ddde905b5e8db4a30b184210378f5bc5"
 dependencies = [
  "hashbrown",
  "relative-path",
@@ -2320,9 +2320,9 @@ dependencies = [
 
 [[package]]
 name = "rquickjs-sys"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cee271d0eeba64f0915b846cb7ae02e16faf3dfdffdca91731101d9d30fe3423"
+checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
 dependencies = [
  "cc",
 ]
